@@ -1,0 +1,19 @@
+[project]
+name = "engine-bt"
+version = "0.1.0"
+description = "Внешний бэктест-движок: обёртка backtesting.py и компилятор DSL → Strategy (AGPL-3.0)"
+requires-python = ">=3.12"
+dependencies = [
+    "backtesting==0.6.6",
+    "pydantic>=2.7",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+    "ruff>=0.8",
+]
+
+[tool.ruff]
+line-length = 96
+target-version = "py312"
