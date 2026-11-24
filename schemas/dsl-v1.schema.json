@@ -1,0 +1,566 @@
+{
+  "$defs": {
+    "ChannelBand": {
+      "additionalProperties": false,
+      "description": "Полоса канала Дончиана (Donchian): максимум/минимум high-low за окно.",
+      "properties": {
+        "band": {
+          "enum": [
+            "upper",
+            "lower"
+          ],
+          "title": "Band",
+          "type": "string"
+        },
+        "window": {
+          "maximum": 500,
+          "minimum": 2,
+          "title": "Window",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "window",
+        "band"
+      ],
+      "title": "ChannelBand",
+      "type": "object"
+    },
+    "ChannelOperand": {
+      "additionalProperties": false,
+      "description": "Операнд-канал: `{\"channel\": {\"window\": 20, \"band\": \"upper\"}}`.",
+      "properties": {
+        "channel": {
+          "$ref": "#/$defs/ChannelBand"
+        }
+      },
+      "required": [
+        "channel"
+      ],
+      "title": "ChannelOperand",
+      "type": "object"
+    },
+    "ConstOperand": {
+      "additionalProperties": false,
+      "description": "Константа: `{\"const\": 100.0}`.",
+      "properties": {
+        "const": {
+          "title": "Const",
+          "type": "number"
+        }
+      },
+      "required": [
+        "const"
+      ],
+      "title": "ConstOperand",
+      "type": "object"
+    },
+    "CorporateActions": {
+      "additionalProperties": false,
+      "description": "Режим учёта корпоративных действий v1 — единственный допустимый:\nсплиты учитываются обязательно (цены скорректированы при загрузке),\nдивиденды исключены (удалены из ISS; пометка обязательна в результате —\narchitecture раздел 5).",
+      "properties": {
+        "dividends": {
+          "const": "excluded",
+          "default": "excluded",
+          "title": "Dividends",
+          "type": "string"
+        },
+        "splits": {
+          "const": "adjust",
+          "default": "adjust",
+          "title": "Splits",
+          "type": "string"
+        }
+      },
+      "title": "CorporateActions",
+      "type": "object"
+    },
+    "Costs": {
+      "additionalProperties": false,
+      "description": "Издержки прогона в базисных пунктах (1 б.п. = 0,01%).\n\nДефолты — стартовые значения «к калибровке владельцем» (решение\nвладельца 2026-11-25, п. 5): комиссия 10 б.п., проскальзывание 5 б.п.",
+      "properties": {
+        "commission_bp": {
+          "default": 10.0,
+          "maximum": 1000,
+          "minimum": 0,
+          "title": "Commission Bp",
+          "type": "number"
+        },
+        "slippage_bp": {
+          "default": 5.0,
+          "maximum": 1000,
+          "minimum": 0,
+          "title": "Slippage Bp",
+          "type": "number"
+        }
+      },
+      "title": "Costs",
+      "type": "object"
+    },
+    "CrossRule": {
+      "additionalProperties": false,
+      "description": "Пересечение: `cross_above` — prev(left) <= prev(right) и cur(left) >\ncur(right); `cross_below` — зеркально (строгие неравенства).",
+      "properties": {
+        "left": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SmaOperand"
+            },
+            {
+              "$ref": "#/$defs/EmaOperand"
+            },
+            {
+              "$ref": "#/$defs/RsiOperand"
+            },
+            {
+              "$ref": "#/$defs/MomentumOperand"
+            },
+            {
+              "$ref": "#/$defs/ChannelOperand"
+            },
+            {
+              "$ref": "#/$defs/PriceOperand"
+            },
+            {
+              "$ref": "#/$defs/ConstOperand"
+            }
+          ],
+          "title": "Left"
+        },
+        "op": {
+          "enum": [
+            "cross_above",
+            "cross_below"
+          ],
+          "title": "Op",
+          "type": "string"
+        },
+        "right": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SmaOperand"
+            },
+            {
+              "$ref": "#/$defs/EmaOperand"
+            },
+            {
+              "$ref": "#/$defs/RsiOperand"
+            },
+            {
+              "$ref": "#/$defs/MomentumOperand"
+            },
+            {
+              "$ref": "#/$defs/ChannelOperand"
+            },
+            {
+              "$ref": "#/$defs/PriceOperand"
+            },
+            {
+              "$ref": "#/$defs/ConstOperand"
+            }
+          ],
+          "title": "Right"
+        }
+      },
+      "required": [
+        "op",
+        "left",
+        "right"
+      ],
+      "title": "CrossRule",
+      "type": "object"
+    },
+    "EmaOperand": {
+      "additionalProperties": false,
+      "description": "Экспоненциальное скользящее среднее (EMA) по закрытиям за `window`.",
+      "properties": {
+        "ema": {
+          "maximum": 500,
+          "minimum": 2,
+          "title": "Ema",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "ema"
+      ],
+      "title": "EmaOperand",
+      "type": "object"
+    },
+    "Execution": {
+      "additionalProperties": false,
+      "description": "Конвенция исполнения v1 — единственная: сигнал по закрытию,\nисполнение по открытию следующего торгового дня (architecture раздел 5).",
+      "properties": {
+        "fill_at": {
+          "const": "next_open",
+          "default": "next_open",
+          "title": "Fill At",
+          "type": "string"
+        },
+        "signal_at": {
+          "const": "close",
+          "default": "close",
+          "title": "Signal At",
+          "type": "string"
+        }
+      },
+      "title": "Execution",
+      "type": "object"
+    },
+    "MomentumOperand": {
+      "additionalProperties": false,
+      "description": "Моментум (rate of change, ROC) в процентах за `window` баров:\n(close[t] / close[t - window] - 1) * 100.",
+      "properties": {
+        "momentum": {
+          "maximum": 500,
+          "minimum": 2,
+          "title": "Momentum",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "momentum"
+      ],
+      "title": "MomentumOperand",
+      "type": "object"
+    },
+    "PercentPosition": {
+      "additionalProperties": false,
+      "description": "Размер позиции — процент капитала на вход (100 = весь капитал).",
+      "properties": {
+        "mode": {
+          "const": "percent",
+          "title": "Mode",
+          "type": "string"
+        },
+        "percent": {
+          "exclusiveMinimum": 0,
+          "maximum": 100,
+          "title": "Percent",
+          "type": "number"
+        }
+      },
+      "required": [
+        "mode",
+        "percent"
+      ],
+      "title": "PercentPosition",
+      "type": "object"
+    },
+    "Period": {
+      "additionalProperties": false,
+      "description": "Диапазон дат прогона (границы включительно). Начало позже конца —\nValidationError («вход позже выхода» — stage-1.2).",
+      "properties": {
+        "from": {
+          "format": "date",
+          "title": "From",
+          "type": "string"
+        },
+        "to": {
+          "format": "date",
+          "title": "To",
+          "type": "string"
+        }
+      },
+      "required": [
+        "from",
+        "to"
+      ],
+      "title": "Period",
+      "type": "object"
+    },
+    "PriceOperand": {
+      "additionalProperties": false,
+      "description": "Ценовое поле бара: `{\"price\": \"close\"}` (open/high/low/close).",
+      "properties": {
+        "price": {
+          "enum": [
+            "open",
+            "high",
+            "low",
+            "close"
+          ],
+          "title": "Price",
+          "type": "string"
+        }
+      },
+      "required": [
+        "price"
+      ],
+      "title": "PriceOperand",
+      "type": "object"
+    },
+    "RsiOperand": {
+      "additionalProperties": false,
+      "description": "Индекс относительной силы (RSI) по закрытиям за `window`.",
+      "properties": {
+        "rsi": {
+          "maximum": 500,
+          "minimum": 2,
+          "title": "Rsi",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "rsi"
+      ],
+      "title": "RsiOperand",
+      "type": "object"
+    },
+    "SharesPosition": {
+      "additionalProperties": false,
+      "description": "Размер позиции — фиксированное количество бумаг (до лотов).",
+      "properties": {
+        "mode": {
+          "const": "shares",
+          "title": "Mode",
+          "type": "string"
+        },
+        "shares": {
+          "maximum": 10000000,
+          "minimum": 1,
+          "title": "Shares",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "mode",
+        "shares"
+      ],
+      "title": "SharesPosition",
+      "type": "object"
+    },
+    "SmaOperand": {
+      "additionalProperties": false,
+      "description": "Простое скользящее среднее (SMA): среднее закрытий за `window` баров.",
+      "properties": {
+        "sma": {
+          "maximum": 500,
+          "minimum": 2,
+          "title": "Sma",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "sma"
+      ],
+      "title": "SmaOperand",
+      "type": "object"
+    },
+    "StopRule": {
+      "additionalProperties": false,
+      "description": "Стоп-выход: закрытие дня t <= цена входа * (1 - percent/100) ->\nсигнал выхода на t, исполнение по открытию t+1 (docstring модуля).",
+      "properties": {
+        "op": {
+          "const": "stop",
+          "title": "Op",
+          "type": "string"
+        },
+        "percent": {
+          "exclusiveMinimum": 0,
+          "maximum": 100,
+          "title": "Percent",
+          "type": "number"
+        }
+      },
+      "required": [
+        "op",
+        "percent"
+      ],
+      "title": "StopRule",
+      "type": "object"
+    },
+    "ThresholdRule": {
+      "additionalProperties": false,
+      "description": "Порог: `threshold_above` — operand > threshold на текущем баре;\n`threshold_below` — operand < threshold.",
+      "properties": {
+        "op": {
+          "enum": [
+            "threshold_above",
+            "threshold_below"
+          ],
+          "title": "Op",
+          "type": "string"
+        },
+        "operand": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SmaOperand"
+            },
+            {
+              "$ref": "#/$defs/EmaOperand"
+            },
+            {
+              "$ref": "#/$defs/RsiOperand"
+            },
+            {
+              "$ref": "#/$defs/MomentumOperand"
+            },
+            {
+              "$ref": "#/$defs/ChannelOperand"
+            },
+            {
+              "$ref": "#/$defs/PriceOperand"
+            },
+            {
+              "$ref": "#/$defs/ConstOperand"
+            }
+          ],
+          "title": "Operand"
+        },
+        "threshold": {
+          "title": "Threshold",
+          "type": "number"
+        }
+      },
+      "required": [
+        "op",
+        "operand",
+        "threshold"
+      ],
+      "title": "ThresholdRule",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "description": "Паспорт стратегии v1: инструмент (тикер), timeframe «1d», период,\nкапитал, правила входа/выхода, размер позиции, издержки, лот,\nкорпоративные действия. Неизвестные поля — ошибка (строгая схема).\n\n`user_id` здесь не живёт — он в модели прогона (конституция, ст. VII).",
+  "properties": {
+    "capital": {
+      "exclusiveMinimum": 0,
+      "maximum": 1000000000000,
+      "title": "Capital",
+      "type": "number"
+    },
+    "corporate_actions": {
+      "$ref": "#/$defs/CorporateActions",
+      "default": {
+        "dividends": "excluded",
+        "splits": "adjust"
+      }
+    },
+    "costs": {
+      "$ref": "#/$defs/Costs",
+      "default": {
+        "commission_bp": 10.0,
+        "slippage_bp": 5.0
+      }
+    },
+    "entry": {
+      "discriminator": {
+        "mapping": {
+          "cross_above": "#/$defs/CrossRule",
+          "cross_below": "#/$defs/CrossRule",
+          "stop": "#/$defs/StopRule",
+          "threshold_above": "#/$defs/ThresholdRule",
+          "threshold_below": "#/$defs/ThresholdRule"
+        },
+        "propertyName": "op"
+      },
+      "oneOf": [
+        {
+          "$ref": "#/$defs/CrossRule"
+        },
+        {
+          "$ref": "#/$defs/ThresholdRule"
+        },
+        {
+          "$ref": "#/$defs/StopRule"
+        }
+      ],
+      "title": "Entry"
+    },
+    "execution": {
+      "$ref": "#/$defs/Execution",
+      "default": {
+        "fill_at": "next_open",
+        "signal_at": "close"
+      }
+    },
+    "exit": {
+      "anyOf": [
+        {
+          "discriminator": {
+            "mapping": {
+              "cross_above": "#/$defs/CrossRule",
+              "cross_below": "#/$defs/CrossRule",
+              "stop": "#/$defs/StopRule",
+              "threshold_above": "#/$defs/ThresholdRule",
+              "threshold_below": "#/$defs/ThresholdRule"
+            },
+            "propertyName": "op"
+          },
+          "oneOf": [
+            {
+              "$ref": "#/$defs/CrossRule"
+            },
+            {
+              "$ref": "#/$defs/ThresholdRule"
+            },
+            {
+              "$ref": "#/$defs/StopRule"
+            }
+          ]
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Exit"
+    },
+    "instrument": {
+      "pattern": "^[A-Z0-9]{1,16}$",
+      "title": "Instrument",
+      "type": "string"
+    },
+    "lot_size": {
+      "default": 1,
+      "maximum": 10000,
+      "minimum": 1,
+      "title": "Lot Size",
+      "type": "integer"
+    },
+    "period": {
+      "$ref": "#/$defs/Period"
+    },
+    "position": {
+      "discriminator": {
+        "mapping": {
+          "percent": "#/$defs/PercentPosition",
+          "shares": "#/$defs/SharesPosition"
+        },
+        "propertyName": "mode"
+      },
+      "oneOf": [
+        {
+          "$ref": "#/$defs/PercentPosition"
+        },
+        {
+          "$ref": "#/$defs/SharesPosition"
+        }
+      ],
+      "title": "Position"
+    },
+    "schema_version": {
+      "const": "1",
+      "default": "1",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "timeframe": {
+      "const": "1d",
+      "default": "1d",
+      "title": "Timeframe",
+      "type": "string"
+    }
+  },
+  "required": [
+    "instrument",
+    "period",
+    "capital",
+    "entry",
+    "position"
+  ],
+  "title": "StrategyPassport",
+  "type": "object"
+}

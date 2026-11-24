@@ -1,0 +1,132 @@
+"""Метрики bt-половины — независимая реализация формул раздела 5.
+
+Формулы совпадают с векторной половиной по определению (единый список
+метрик roadmap M2), но написаны отдельно: две реализации одной формулы
+защищают от общей ошибки понимания — расхождение ловит Verification Gate
+(3.4). Аннуализация — 252 торговых дня (стартовая константа, к калибровке).
+Метрики считаются из кривой капитала bt и сделок bt — числа bt-движка,
+не библиотечные статистики (статистики bt используется для самопроверки).
+"""
+
+from __future__ import annotations
+
+import itertools
+import math
+from datetime import date
+
+ANNUALIZATION_DAYS = 252
+
+
+def log_returns(equity: list[float]) -> list[float]:
+    return [
+        math.log(cur / prev)
+        for prev, cur in itertools.pairwise(equity)
+        if prev > 0 and cur > 0
+    ]
+
+
+def total_return(equity: list[float], capital: float) -> float:
+    if not equity or capital <= 0:
+        return 0.0
+    return equity[-1] / capital - 1.0
+
+
+def cagr(equity: list[float], capital: float) -> float:
+    if len(equity) < 2 or capital <= 0 or equity[0] <= 0:
+        return 0.0
+    years = len(equity) / ANNUALIZATION_DAYS
+    if equity[-1] <= 0:
+        return -1.0
+    return (equity[-1] / capital) ** (1.0 / years) - 1.0
+
+
+def max_drawdown(equity: list[float]) -> tuple[float, int, int]:
+    """(просадка, индекс пика, индекс дна); (0.0, 0, 0) для пустой/растущей."""
+    if not equity:
+        return 0.0, 0, 0
+    peak = equity[0]
+    peak_i = 0
+    worst, worst_peak, worst_trough = 0.0, 0, 0
+    for i, value in enumerate(equity):
+        if value > peak:
+            peak, peak_i = value, i
+        if peak > 0:
+            dd = value / peak - 1.0
+            if dd < worst:
+                worst, worst_peak, worst_trough = dd, peak_i, i
+    return worst, worst_peak, worst_trough
+
+
+def volatility(equity: list[float]) -> float:
+    rets = log_returns(equity)
+    if len(rets) < 2:
+        return 0.0
+    mean = sum(rets) / len(rets)
+    var = sum((x - mean) ** 2 for x in rets) / (len(rets) - 1)
+    return math.sqrt(var) * math.sqrt(ANNUALIZATION_DAYS)
+
+
+def sharpe(equity: list[float]) -> float:
+    rets = log_returns(equity)
+    if len(rets) < 2:
+        return 0.0
+    mean = sum(rets) / len(rets)
+    var = sum((x - mean) ** 2 for x in rets) / (len(rets) - 1)
+    std = math.sqrt(var)
+    return 0.0 if std == 0 else mean / std * math.sqrt(ANNUALIZATION_DAYS)
+
+
+def win_rate(pnls: list[float]) -> float:
+    if not pnls:
+        return 0.0
+    return sum(1 for p in pnls if p > 0) / len(pnls)
+
+
+def exposure(positions: list[int]) -> float:
+    if not positions:
+        return 0.0
+    return sum(1 for p in positions if p > 0) / len(positions)
+
+
+def buyhold_return(capital: float, first_open: float, last_close: float,
+                   lot: int, spread: float, commission: float) -> float:
+    """«Купить и держать»: сопоставимые издержки — вход по первому
+    открытию с проскальзыванием (комиссия входа — от скорректированной
+    цены, как у bt), закрытие по последнему закрытию, комиссия выхода —
+    от сырой цены; floor до лотов, как у стратегии."""
+    if first_open <= 0 or capital <= 0:
+        return 0.0
+    fill = first_open * (1.0 + spread)
+    qty = int(capital / (fill * (1.0 + commission)) // lot) * lot
+    if qty <= 0:
+        return 0.0
+    cash = capital - qty * fill - qty * fill * commission
+    end = cash + qty * last_close - qty * last_close * commission
+    return end / capital - 1.0
+
+
+def compute_all(equity_curve: list[tuple[date, float]],
+                trade_pnls: list[float], positions: list[int],
+                capital: float, buyhold: float) -> dict[str, float | int | str | None]:
+    eq = [e for _, e in equity_curve]
+    dd, dd_start, dd_end = max_drawdown(eq)
+    total = total_return(eq, capital)
+    return {
+        "total_return": total,
+        "cagr": cagr(eq, capital),
+        "max_drawdown": dd,
+        "drawdown_start": equity_curve[dd_start][0].isoformat()
+        if len(eq) > dd_start >= 0 else None,
+        "drawdown_end": equity_curve[dd_end][0].isoformat()
+        if len(eq) > dd_end >= 0 else None,
+        "volatility": volatility(eq),
+        "sharpe": sharpe(eq),
+        "trades_count": len(trade_pnls),
+        "win_rate": win_rate(trade_pnls),
+        "exposure": exposure(positions),
+        "buyhold_return": buyhold,
+        "buyhold_diff": total - buyhold,
+    }
+
+
+__all__ = ["ANNUALIZATION_DAYS", "buyhold_return", "compute_all"]
