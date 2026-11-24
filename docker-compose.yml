@@ -1,0 +1,12 @@
+# compose engine-bt: образ движка для монорепо (architecture раздел 11).
+# Подключение монорепо — ссылка на готовый образ с пином версии;
+# для дев-цикла — git-игнорируемый docker-compose.override.yml со сборкой
+# из соседнего чекаута.
+services:
+  engine-bt:
+    image: engine-bt:0.1.0
+    build: .
+    container_name: msa-engine-bt
+    stdin_open: true # задача JSON — через stdin (runner)
+    tty: false
+    restart: "no"
