@@ -9,6 +9,14 @@ bt-семантика издержек (проверена прогоном 0.6.
 входа (buy: open*(1+spread)), выход по сырой цене; комиссия — доля оборота
 на обеих ногах. Векторная половина воспроизводит ту же семантику, поэтому
 цены сделок обеих половин сходятся точно (ст. V).
+
+Конечное состояние — правило 6 конвенций (END_OF_DATA_CLOSE): открытая
+на конец периода позиция закрывается по ПОСЛЕДНЕМУ ЗАКРЫТИЮ с комиссией
+выхода, без проскальзывания (выход по сырой цене). Умолчание bt 0.6.6
+(finalize_trades=True) закрывало по ОТКРЫТИЮ последнего бара — против
+конвенции и векторной половины (факт 2026-11-26); обёртка закрывает
+позиция сама (finalize_trades=False + синтетический выход) — правка
+2026-12-01, решение владельца (правки engine-bt разрешены).
 """
 
 from __future__ import annotations
@@ -68,30 +76,64 @@ def run_task(task_payload: dict) -> dict:
     bt = Backtest(
         frame, strategy_class, cash=capital, commission=commission,
         spread=spread, margin=1.0, trade_on_close=False, hedging=False,
-        exclusive_orders=True, finalize_trades=True,
+        exclusive_orders=True, finalize_trades=False,
     )
     stats = bt.run()
     strategy = stats["_strategy"]
     collector: pd.DataFrame = strategy.collector.full_series()
 
+    equity = stats["_equity_curve"]["Equity"]
+    last_close = float(frame["Close"].iloc[-1])
+
     trades = [
         Trade(
             entry_date=row.EntryTime.date().isoformat(),
             entry_price=float(row.EntryPrice),
-            exit_date=row.ExitTime.date().isoformat() if row.ExitTime else None,
-            exit_price=float(row.ExitPrice) if row.ExitPrice else None,
+            exit_date=row.ExitTime.date().isoformat(),
+            exit_price=float(row.ExitPrice),
             quantity=int(abs(row.Size)),
-            commission=float(row.Commission) if row.Commission == row.Commission else 0.0,
+            commission=float(row.Commission),
             pnl=float(row.PnL),
         )
         for row in stats["_trades"].itertuples()
     ]
 
-    equity = stats["_equity_curve"]["Equity"]
+    exit_fee = 0.0
+    open_trades = strategy.trades  # открытая позиция в таблицу _trades не попадает
+    if open_trades:
+        # Правило 6 конвенций: выход по последнему закрытию — сырая цена
+        # (без проскальзывания), комиссия выхода от неё; pnl и итоговая
+        # точка кривой — как в векторной половине (engine_vector,
+        # _close_position): pnl = (выход − вход)·размер − обе комиссии.
+        # Инструмент один, exclusive_orders — открытая сделка не больше одной.
+        trade = open_trades[0]
+        quantity = int(abs(trade.size))
+        amount_out = last_close * quantity
+        fee_out = commission * amount_out
+        fee_in = commission * float(trade.entry_price) * quantity
+        pnl = (
+            (last_close - float(trade.entry_price)) * float(trade.size)
+            - fee_out - fee_in
+        )
+        trades.append(Trade(
+            entry_date=trade.entry_time.date().isoformat(),
+            entry_price=float(trade.entry_price),
+            exit_date=equity.index[-1].date().isoformat(),
+            exit_price=last_close,
+            quantity=quantity,
+            commission=fee_in + fee_out,
+            pnl=pnl,
+        ))
+        exit_fee = fee_out
+
     equity_curve = [
         {"date": ts.date().isoformat(), "equity": float(value)}
         for ts, value in equity.items()
     ]
+    if exit_fee:
+        # финальная точка — после закрытия позиции: отметка по закрытию
+        # минус комиссия выхода (векторная половина: equity = cash)
+        equity_curve[-1]["equity"] -= exit_fee
     bar_signals = [
         {
             "date": ts.date().isoformat(),
@@ -107,7 +149,10 @@ def run_task(task_payload: dict) -> dict:
     last_close = float(frame["Close"].iloc[-1])
     buyhold = bh_return(capital, first_open, last_close, lot, spread, commission)
     metrics = compute_all(
-        equity_curve=[(ts.date(), float(v)) for ts, v in equity.items()],
+        equity_curve=[
+            (ts.date(), point["equity"])
+            for ts, point in zip(equity.index, equity_curve, strict=True)
+        ],
         trade_pnls=[float(t.pnl) for t in trades],
         positions=positions,
         capital=capital,
