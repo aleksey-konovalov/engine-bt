@@ -305,6 +305,19 @@ def test_shares_sizing_floors_to_lots():
     assert result["trades"][0]["quantity"] == 100
 
 
+def test_exit_signal_burns_entry_when_flat():
+    # приоритет выхода (конвенция 3) — вход сгорает и вне позиции:
+    # одновременные сигналы выхода и входа не открывают сделку (return
+    # после сигнала выхода; зеркально test_engine_vector монорепо)
+    row = load("commission_lot_10")
+    task = _task(row, entry={"op": "threshold_above",
+                             "operand": {"price": "close"}, "threshold": 99.0},
+                 exit_={"op": "threshold_below",
+                        "operand": {"price": "close"}, "threshold": 101.0})
+    result = run_task(task)
+    assert result["trades"] == []
+
+
 def test_insufficient_funds_cancels_entry():
     # фиксированный размер превышает капитал: приказ отменяется (сигнал
     # сгорает) — синхронно с векторной проверкой
