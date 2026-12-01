@@ -21,6 +21,7 @@ bt-семантика издержек (проверена прогоном 0.6.
 
 from __future__ import annotations
 
+import numpy as np
 import pandas as pd
 from pydantic import ValidationError
 
@@ -45,7 +46,10 @@ def _candles_frame(task: BacktestTask) -> pd.DataFrame:
             "High": data.high,
             "Low": data.low,
             "Close": data.close,
-            "Volume": data.volume,
+            # None (индекс, правило объёма) → NaN: bt 0.6.6 делает Volume
+            # необязательной (при all-null сам глушит чтение в графиках),
+            # расчёт объём не использует
+            "Volume": [np.nan if v is None else v for v in data.volume],
         },
         index=index,
     )

@@ -76,7 +76,11 @@ def validate_passport(passport: dict[str, Any]) -> None:
 
 class CandleData(BaseModel):
     """Свечи внутри задачи (InMemory, v1): параллельные колонки, даты ISO.
-    Цены скорректированы по сплитам (конвенция раздела 5)."""
+    Цены скорректированы по сплитам (конвенция раздела 5). Колонка объёма —
+    по правилу объёма (arch §5, решение владельца 2026-12-01): все значения
+    положительны (акция) или все отсутствуют — None/NaN (индекс, сигнатура
+    ответа сервиса данных для IMOEX); смешанная колонка или неположительное
+    значение — явный отказ задачи."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -85,7 +89,7 @@ class CandleData(BaseModel):
     high: list[float]
     low: list[float]
     close: list[float]
-    volume: list[float]
+    volume: list[float | None]
 
     @model_validator(mode="after")
     def _aligned(self) -> CandleData:
@@ -101,7 +105,15 @@ class CandleData(BaseModel):
                 raise TaskRejected(
                     f"некорректная цена в колонке {name}: NaN, 0 или меньше"
                 )
-        if any(v <= 0 for v in self.volume):
+        missing = [v is None or math.isnan(v) for v in self.volume]
+        if all(missing):
+            pass  # индекс: объёмов нет — контроль ликвидности не выполняется
+        elif any(missing):
+            raise TaskRejected(
+                "смешанная колонка объёма: часть значений есть, "
+                "часть отсутствует"
+            )
+        elif any(v <= 0 for v in self.volume):
             raise TaskRejected(
                 "нулевой или отрицательный объём — день неликвиден"
             )

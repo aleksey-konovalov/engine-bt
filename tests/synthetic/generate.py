@@ -18,10 +18,14 @@
 - zero_volume_10    — нулевой объём: понятная ошибка качества;
 - split_adjusted_20 — скорректированные по сплиту цены: сделки не ломаются;
 - boundary_step_10  — ступенька цен: строгое неравенство пересечения;
-- sma_cross_300     — волна для SMA-пересечений (золотой кейс 4.2).
+- sma_cross_300     — волна для SMA-пересечений (золотой кейс 4.2);
+- index_sma_300     — та же волна с объёмом null у всех баров (сигнатура
+  индекса, правило объёма arch §5): пересечения со сделками;
+- index_flat_10     — flat 100 с объёмом null: индекс без сделок.
 
 CSV: date,open,high,low,close,volume; date — индекс datetime64 (ISO),
-цены скорректированы по сплитам (конвенция раздела 5).
+цены скорректированы по сплитам (конвенция раздела 5). Пустая ячейка
+объёма при чтении — NaN (значение отсутствует, индекс).
 """
 
 from __future__ import annotations
@@ -41,6 +45,8 @@ MANIFEST: dict[str, str] = {
     "split_adjusted_20": "flat 50 — ряд после сплит-коррекции 2:1",
     "boundary_step_10": "ступенька 100 -> 105 на день 5",
     "sma_cross_300": "синусоида 100±15, период 40, 300 дней",
+    "index_sma_300": "та же синусоида, объём null у всех баров — индекс со сделками",
+    "index_flat_10": "flat 100, объём null — индекс без сделок",
 }
 
 
@@ -105,6 +111,19 @@ def sma_cross_300() -> pd.DataFrame:
     return _frame(idx, prices)
 
 
+def index_sma_300() -> pd.DataFrame:
+    # тот же ценовой путь, что sma_cross_300, но объём отсутствует у всех
+    # баров — сигнатура индекса (в CSV пустые ячейки → NaN при чтении)
+    idx = _business_days(300)
+    prices = [100.0 + 15.0 * math_sin_2pi(i / 40.0) for i in range(300)]
+    return _frame(idx, prices, volumes=[float("nan")] * 300)
+
+
+def index_flat_10() -> pd.DataFrame:
+    # flat 100 без объёма: SMA 20/50 совпадают — пересечений и сделок нет
+    return _frame(_business_days(10), [100.0] * 10, volumes=[float("nan")] * 10)
+
+
 def math_sin_2pi(x: float) -> float:
     import math
 
@@ -119,6 +138,8 @@ GENERATORS = {
     "split_adjusted_20": split_adjusted_20,
     "boundary_step_10": boundary_step_10,
     "sma_cross_300": sma_cross_300,
+    "index_sma_300": index_sma_300,
+    "index_flat_10": index_flat_10,
 }
 
 

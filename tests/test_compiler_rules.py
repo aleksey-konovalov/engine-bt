@@ -281,6 +281,46 @@ def test_reference_zero_volume_rejected():
         run_task(task)
 
 
+def test_reference_index_answers():
+    """Эталонный индексный ряд (этап 6.4): объём null у всех баров —
+    сигнатура индекса; тот же ценовой путь, что sma_cross_300, — те же
+    захардкоженные ответы (bt 0.6.6 объём в расчёте не использует)."""
+    row = load("index_sma_300")
+    task = _task(row, entry={"op": "cross_above",
+                             "left": {"sma": 20}, "right": {"sma": 50}},
+                 exit_={"op": "cross_below",
+                        "left": {"sma": 20}, "right": {"sma": 50}})
+    task["candles"]["volume"] = [None] * len(row)
+    result = run_task(task)
+    m = result["metrics"]
+    assert m["trades_count"] == 7
+    assert result["trades"][0]["quantity"] == 882
+    assert m["total_return"] == pytest.approx(-0.819852, abs=1e-5)
+    assert m["buyhold_return"] == pytest.approx(0.023465, abs=1e-5)
+
+
+def test_reference_index_no_trades():
+    # flat-индекс: SMA 20/50 совпадают — пересечений нет, сделок нет
+    row = load("index_flat_10")
+    task = _task(row, entry={"op": "cross_above",
+                             "left": {"sma": 20}, "right": {"sma": 50}},
+                 exit_={"op": "cross_below",
+                        "left": {"sma": 20}, "right": {"sma": 50}})
+    task["candles"]["volume"] = [None] * len(row)
+    result = run_task(task)
+    assert result["metrics"]["trades_count"] == 0
+
+
+def test_reference_mixed_volume_rejected():
+    # смешанная колонка (часть значений есть, часть null) — явный отказ
+    row = load("commission_lot_10")
+    task = _task(row, entry={"op": "threshold_above",
+                             "operand": {"price": "close"}, "threshold": 1.0})
+    task["candles"]["volume"][3] = None
+    with pytest.raises(TaskRejected, match="смешанная колонка объёма"):
+        run_task(task)
+
+
 def test_repeat_same_task_same_result():
     row = load("sma_cross_300")
     task = _task(row, entry={"op": "cross_above",
