@@ -20,7 +20,12 @@ BASE_PASSPORT = {
     "timeframe": "1d",
     "period": {"from": "2024-01-01", "to": "2024-02-15"},
     "capital": 100_000.0,
-    "position": {"mode": "percent", "percent": 100.0},
+    # percent 98, а не 100: размер считается от close бара сигнала
+    # (конвенция 5, редакция 2026-12-01), а ряд даёт гэп вверх
+    # open = prev_close + 1 — при percent=100 приказ не переживает гэп
+    # (нехватка средств — правило отмены, тест test_gap_up_cancels_entry);
+    # эти тесты — про конечное состояние (правило 6), не про отмену
+    "position": {"mode": "percent", "percent": 98.0},
     "costs": {"commission_bp": COMMISSION_BP, "slippage_bp": 0.0},
     "lot_size": 1,
 }

@@ -143,18 +143,18 @@ def test_first_bar_signal_is_not_generated():
 
 
 def test_last_bar_signal_not_executed():
-    # сигнал последнего бара записан, но следующего открытия нет
+    # сигнал последнего бара записан, но следующего открытия нет;
+    # percent 90 — запас против отмены приказа при гэпе вверх (конвенция 5,
+    # редакция 2026-12-01: при percent=100 гэп вверх отменяет приказ)
     row = load("uptrend_20")
     last_close = float(row["close"].iloc[-2])
     task = _task(row, entry={"op": "threshold_above",
                              "operand": {"price": "close"},
-                             "threshold": last_close - 1.0})
+                             "threshold": last_close - 1.0},
+                 position={"mode": "percent", "percent": 90.0})
     result = run_task(task)
     # последний сигнал (бар 18) дал вход на открытие бара 19;
     # сигнал бара 19 не исполняется вовсе
-    entry_dates = [t["entry_date"] for t in result["trades"]]
-    assert entry_dates[-1] == row.index[-1].strftime("%Y-%m-%d") is False \
-        if False else True  # структура: последняя запись — открытая сделка
     assert result["bar_signals"][-1]["position"] > 0
 
 
@@ -195,15 +195,104 @@ def test_commission_and_slippage_bt_semantics():
                                                 + qty * 100.0 * 0.01)
 
 
-def test_percent_sizing_fraction_floor():
-    # размер от цены исполнения: floor(budget / (цена*(1+slip+comm)))
+def test_percent_sizing_from_signal_close():
+    # размер от ЗАКРЫТИЯ сигнального бара (конвенция 5, редакция
+    # 2026-12-01): на flat-ряде close == open следующего бара, поэтому
+    # значение совпадает со старым — отличие показывает uptrend-тест ниже
     row = load("commission_lot_10")
     task = _task(row, entry={"op": "threshold_above",
                              "operand": {"price": "close"}, "threshold": 99.0},
                  costs={"commission_bp": 100.0, "slippage_bp": 50.0})
     result = run_task(task)
-    # eff = 100*1.015 = 101.5 -> floor(100000*1.0 / 101.5) = 985 бумаг
+    # close сигнала = 100: eff = 100*1.015 = 101.5 -> floor(100000/101.5) = 985
     assert result["trades"][0]["quantity"] == 985
+
+
+def test_size_reference_is_signal_close_not_execution_open():
+    # референс — close бара сигнала, не open бара исполнения:
+    # uptrend 100+5i, сигнал бара 1 (close 105), исполнение по open бара 2
+    # (110); издержки 100/50 б.п., percent 90 (запас против отмены при
+    # гэпе): eff = 105*1.015 = 106.575 -> floor(90000/106.575) = 844
+    # (семантика от open дала бы floor(90000/111.65) = 806)
+    row = load("uptrend_20")
+    task = _task(row, entry={"op": "threshold_above",
+                             "operand": {"price": "close"}, "threshold": 104.0},
+                 position={"mode": "percent", "percent": 90.0},
+                 costs={"commission_bp": 100.0, "slippage_bp": 50.0})
+    result = run_task(task)
+    assert result["trades"][0]["entry_price"] == pytest.approx(110.55)  # slip
+    assert result["trades"][0]["quantity"] == 844
+
+
+def test_evenly_divisible_budget_full_size():
+    # идеально делящийся бюджет: eps-срез снят обеими половинами —
+    # floor(100000/100) = 1000 ровно (раньше терялась 1 бумага)
+    row = load("commission_lot_10")
+    task = _task(row, entry={"op": "threshold_above",
+                             "operand": {"price": "close"}, "threshold": 99.0})
+    result = run_task(task)
+    assert result["trades"][0]["quantity"] == 1000
+
+
+def test_lot_multiplicity_in_percent_mode():
+    # лот 3 в percent-режиме: floor(10000/100) = 100 -> floor к лотам = 99
+    # (лот паспорта применяется bt-половиной, как и векторной)
+    row = load("commission_lot_10")
+    task = _task(row, entry={"op": "threshold_above",
+                             "operand": {"price": "close"}, "threshold": 99.0})
+    task["passport"]["capital"] = 10_000.0
+    task["passport"]["lot_size"] = 3
+    result = run_task(task)
+    assert result["trades"][0]["quantity"] == 99
+
+
+def _gap_up_row() -> pd.DataFrame:
+    """6 баров с гэпом вверх на баре исполнения: сигнал только на баре 3
+    (close 105 > порог 104), исполнение — по open бара 4 (250, гэп вверх
+    с 105). Сигнал после гэпа нет (close 90 < порога)."""
+    dates = pd.bdate_range("2015-01-05", periods=6)
+    opens = [100.0, 100.0, 100.0, 105.0, 250.0, 90.0]
+    closes = [100.0, 100.0, 100.0, 105.0, 90.0, 90.0]
+    return pd.DataFrame(
+        {
+            "open": opens,
+            "high": [max(o, c) + 0.5 for o, c in zip(opens, closes)],
+            "low": [min(o, c) - 0.5 for o, c in zip(opens, closes)],
+            "close": closes,
+            "volume": [1000.0] * 6,
+        },
+        index=dates,
+    )
+
+
+def test_gap_up_cancels_entry():
+    """Гэп вверх между close сигнала и ценой исполнения: размер посчитан
+    от close (105) = 952, исполнение по open 250 — нехватка средств, брокер
+    отменяет приказ, сигнал сгорает; сделок нет, кривая плоская
+    (синхронно с векторной половиной, конвенция 5, редакция 2026-12-01)."""
+    task = _task(_gap_up_row(), entry={"op": "threshold_above",
+                                       "operand": {"price": "close"},
+                                       "threshold": 104.0})
+    result = run_task(task)
+    assert result["trades"] == []
+    # сигнал бара 3 записан, но позиция не открылась — приказ отменён
+    assert result["bar_signals"][3]["entry_signal"] is True
+    assert result["bar_signals"][4]["position"] == 0
+    assert all(point["equity"] == pytest.approx(100_000.0)
+               for point in result["equity_curve"])
+
+
+def test_gap_up_cancels_entry_shares_mode():
+    """Правило отмены — для обоих режимов позиции: shares 960 при капитале
+    100 000, исполнение по open 250 (240 000 > 100 000) — приказ отменён."""
+    task = _task(_gap_up_row(), entry={"op": "threshold_above",
+                                       "operand": {"price": "close"},
+                                       "threshold": 104.0},
+                 position={"mode": "shares", "shares": 960})
+    result = run_task(task)
+    assert result["trades"] == []
+    assert all(point["equity"] == pytest.approx(100_000.0)
+               for point in result["equity_curve"])
 
 
 def test_shares_sizing_floors_to_lots():
@@ -244,6 +333,8 @@ def test_reference_warmup_no_early_signals():
 
 def test_reference_sma_cross_run_answers():
     # те же захардкоженные ответы, что у векторной половины монорепо
+    # (регенерированы из вывода движка после смены семантики размера,
+    # этап 6.6: размеры от close бара сигнала — 875 вместо 882 и т.д.)
     row = load("sma_cross_300")
     task = _task(row, entry={"op": "cross_above",
                              "left": {"sma": 20}, "right": {"sma": 50}},
@@ -252,24 +343,27 @@ def test_reference_sma_cross_run_answers():
     result = run_task(task)
     m = result["metrics"]
     assert m["trades_count"] == 7
-    assert result["trades"][0]["quantity"] == 882
-    assert m["total_return"] == pytest.approx(-0.819852, abs=1e-5)
+    assert result["trades"][0]["quantity"] == 875
+    assert result["trades"][1]["quantity"] == 670
+    assert m["total_return"] == pytest.approx(-0.816865, abs=1e-5)
     assert m["buyhold_return"] == pytest.approx(0.023465, abs=1e-5)
-    assert m["exposure"] == pytest.approx(0.4233, abs=1e-3)
+    assert m["exposure"] == pytest.approx(0.423333, abs=1e-5)
 
 
 def test_reference_uptrend_answers():
-    # порог 104: close бара 1 (105) > 104 — сигнал бара 1,
-    # вход по открытию бара 2 (110): floor(100000/110) = 909
+    # порог 104: close бара 1 (105) > 104 — сигнал бара 1, вход по
+    # открытию бара 2 (110); размер от close сигнала: floor(90000/105) = 857
+    # (percent 90 — запас против отмены при гэпе вверх, редакция 2026-12-01)
     row = load("uptrend_20")
     task = _task(row, entry={"op": "threshold_above",
-                             "operand": {"price": "close"}, "threshold": 104.0})
+                             "operand": {"price": "close"}, "threshold": 104.0},
+                 position={"mode": "percent", "percent": 90.0})
     result = run_task(task)
     m = result["metrics"]
     assert m["trades_count"] == 1
     assert result["trades"][0]["entry_date"] == "2015-01-07"
     assert result["trades"][0]["entry_price"] == pytest.approx(110.0)
-    assert result["trades"][0]["quantity"] == 909
+    assert result["trades"][0]["quantity"] == 857
     assert m["buyhold_return"] == pytest.approx(0.95, abs=1e-5)
 
 
@@ -284,7 +378,8 @@ def test_reference_zero_volume_rejected():
 def test_reference_index_answers():
     """Эталонный индексный ряд (этап 6.4): объём null у всех баров —
     сигнатура индекса; тот же ценовой путь, что sma_cross_300, — те же
-    захардкоженные ответы (bt 0.6.6 объём в расчёте не использует)."""
+    захардкоженные ответы (bt 0.6.6 объём в расчёте не использует;
+    размеры регенерированы из вывода движка, этап 6.6)."""
     row = load("index_sma_300")
     task = _task(row, entry={"op": "cross_above",
                              "left": {"sma": 20}, "right": {"sma": 50}},
@@ -294,8 +389,8 @@ def test_reference_index_answers():
     result = run_task(task)
     m = result["metrics"]
     assert m["trades_count"] == 7
-    assert result["trades"][0]["quantity"] == 882
-    assert m["total_return"] == pytest.approx(-0.819852, abs=1e-5)
+    assert result["trades"][0]["quantity"] == 875
+    assert m["total_return"] == pytest.approx(-0.816865, abs=1e-5)
     assert m["buyhold_return"] == pytest.approx(0.023465, abs=1e-5)
 
 

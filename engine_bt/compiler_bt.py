@@ -9,18 +9,27 @@ bt-механика сама даёт конвенцию «сигнал по з�
 начинает прогон с бара 1) — сигнал закрытия первого бара не генерируется;
 то же правило воспроизводит векторная половина (синхронизация половин).
 
-Размер позиции (решение агента 2026-11-25 — к калибровке владельцем):
-- percent — fraction-размер bt: количество = floor(доля маржи / (цена
-  исполнения * (1 + spread + комиссия))) целых бумаг в момент исполнения;
-- shares — floor(штук / лот) * лот целыми юнитами; при нехватке средств
-  брокер отменяет приказ (векторная половина делает ту же проверку).
-Лоты: библиотека округляет до целых бумаг — кратность лотам реализуется
-передачей размера, кратного лотам (для percent-режима кратность
-обеспечивается лотами = 1 в сверочных прогонах v1).
+Размер позиции (новая редакция конвенции 5 — решение владельца
+2026-12-01, выравнивание семантики половин; прежнее решение агента
+2026-11-25 «fraction + eps-срез — к калибровке» снято подтверждением):
+- размер считается от ЗАКРЫТИЯ бара сигнала t (цена решения, наблюдаема
+  к моменту приказа): percent — round_lots(floor(капитал без позиции ×
+  percent/100 / (close_t × (1 + (slip + комиссия)/10000))), лот);
+  shares — floor(штук) к лотам паспорта, как было;
+- приказ несёт ЯВНЫЙ целочисленный размер `buy(size=N)` — fraction-путь
+  библиотеки не используется (eps-срез бюджета существовал ради него и
+  снят обеими половинами);
+- исполнение — по открытию следующего бара с ценой; нехватка средств
+  (гэп close_t → цена исполнения) отменяет приказ брокером bt
+  (backtesting.py:1006: размер × (цена входа с проскальзыванием +
+  комиссия от сырой цены открытия) > доступная маржа) — та же проверка
+  в векторной половине, сигнал сгорает в обеих (для обоих режимов
+  позиции); библиотека backtesting.py не трогается.
 """
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import pandas as pd
@@ -33,10 +42,6 @@ SUPPORTED_INDICATORS = ("sma", "ema", "rsi", "momentum", "channel",
 SUPPORTED_RULES = ("cross_above", "cross_below",
                    "threshold_above", "threshold_below", "stop")
 PRICE_FIELDS = {"open": "Open", "high": "High", "low": "Low", "close": "Close"}
-FRACTION_EPS = 1e-9
-"""Синхронный с векторной половиной срез бюджета: fraction bt строго < 1
-(1.0 библиотека трактует как «1 юнит»); на идеально делящихся бюджетах
-обе половины теряют 1 бумагу (~0.1%) — цена совместимости."""
 
 
 class SignalCollector:
@@ -173,12 +178,16 @@ def compile_strategy(passport: dict[str, Any]) -> type[Strategy]:
                 self.data.index,
             )
             sizing = passport["position"]
-            # fraction строго < 1 — семантика bt (1.0 трактуется как
-            # «1 юнит»); срез синхронен с векторной половиной
-            self._pct = (sizing["percent"] / 100.0 * (1.0 - FRACTION_EPS)
+            # доля капитала без позиции; размер считается в next() от
+            # закрытия сигнального бара (конвенция 5, редакция 2026-12-01)
+            self._pct = (sizing["percent"] / 100.0
                          if sizing["mode"] == "percent" else None)
             self._shares = (
                 sizing["shares"] if sizing["mode"] == "shares" else None
+            )
+            costs = passport["costs"]
+            self._cost_rate = (
+                (costs["slippage_bp"] + costs["commission_bp"]) / 10_000.0
             )
             lot = int(passport.get("lot_size", 1))
             self._lot = max(lot, 1)
@@ -188,11 +197,21 @@ def compile_strategy(passport: dict[str, Any]) -> type[Strategy]:
                 else None
             )
 
-        def _next_size(self) -> float:
+        def _next_size(self) -> int:
+            """Размер входа от закрытия ТЕКУЩЕГО (сигнального) бара.
+
+            percent — round_lots(floor(капитал без позиции × percent /
+            (close_t × (1 + slip + комиссия))), лот паспорта); shares —
+            floor к лотам паспорта. Приказ с этим целым размером исполняет
+            брокер на открытии следующего бара; нехватка средств отменяет
+            приказ (проверка брокера bt — синхронна с векторной половиной).
+            """
             if self._pct is not None:
-                return self._pct  # fraction — bt считает юниты сам
-            qty = (self._shares // self._lot) * self._lot
-            return max(qty, 0)
+                budget = self.equity * self._pct
+                eff = float(self.data.Close[-1]) * (1.0 + self._cost_rate)
+                return max(math.floor(budget / eff) // self._lot
+                           * self._lot, 0)
+            return max((self._shares // self._lot) * self._lot, 0)
 
         def next(self) -> None:
             i = len(self.data) - 1
