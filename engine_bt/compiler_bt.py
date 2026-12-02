@@ -84,7 +84,12 @@ def _operand_series(data, operand: dict[str, Any]) -> pd.Series:
     if kind == "sma":
         return close.rolling(int(value)).mean()
     if kind == "ema":
-        return close.ewm(span=int(value), adjust=False).mean()
+        # прогрев: значения до полного окна — NaN, сигнала нет (ревью M2,
+        # п. 3.3); ewm рекурсивен от первого бара, min_periods гасит
+        # значения до window наблюдений
+        return close.ewm(
+            span=int(value), adjust=False, min_periods=int(value)
+        ).mean()
     if kind == "rsi":
         return _rsi(close, int(value))
     if kind == "momentum":
@@ -109,9 +114,17 @@ def _operand_series(data, operand: dict[str, Any]) -> pd.Series:
 
 
 def _rsi(close: pd.Series, window: int) -> pd.Series:
+    """RSI с прогревом (ревью M2, п. 3.3): до window наблюдений усреднения
+    gain/loss — NaN, значение индикатора отсутствует (нулевой убыток
+    в прогреве не считается «RSI = 100»); после прогрева нулевой убыток
+    даёт RSI 100 — стандартная семантика Wilder."""
     delta = close.diff()
-    gain = delta.clip(lower=0.0).ewm(alpha=1.0 / window, adjust=False).mean()
-    loss = (-delta).clip(lower=0.0).ewm(alpha=1.0 / window, adjust=False).mean()
+    gain = delta.clip(lower=0.0).ewm(
+        alpha=1.0 / window, adjust=False, min_periods=window
+    ).mean()
+    loss = (-delta).clip(lower=0.0).ewm(
+        alpha=1.0 / window, adjust=False, min_periods=window
+    ).mean()
     rs = gain / loss.where(loss != 0.0, other=float("nan"))
     out = 100.0 - 100.0 / (1.0 + rs)
     return out.where(loss != 0.0, other=100.0)
@@ -179,9 +192,16 @@ def compile_strategy(passport: dict[str, Any]) -> type[Strategy]:
             )
             sizing = passport["position"]
             # доля капитала без позиции; размер считается в next() от
-            # закрытия сигнального бара (конвенция 5, редакция 2026-12-01)
-            self._pct = (sizing["percent"] / 100.0
-                         if sizing["mode"] == "percent" else None)
+            # закрытия сигнального бара (конвенция 5, редакция 2026-12-01);
+            # percent хранится «сырым» — двоичная дробь percent/100
+            # до умножения на капитал теряет точность (29 % → 289.99…,
+            # двойной floor оставлял 280 вместо 290 бумаг — ревью M2, п.
+            # 3.1); порядок фиксирован: (капитал × percent) / 100,
+            # как в векторной половине (engine_vector._entry_quantity)
+            self._pct = (
+                float(sizing["percent"])
+                if sizing["mode"] == "percent" else None
+            )
             self._shares = (
                 sizing["shares"] if sizing["mode"] == "shares" else None
             )
@@ -207,7 +227,10 @@ def compile_strategy(passport: dict[str, Any]) -> type[Strategy]:
             приказ (проверка брокера bt — синхронна с векторной половиной).
             """
             if self._pct is not None:
-                budget = self.equity * self._pct
+                # (капитал × percent) / 100 — умножение вперёд деления:
+                # 100000 × 29 и 2900000/100 точны в двоичном float,
+                # budget = 29000.0 ровно (не 28999.999…, ревью M2 п. 3.1)
+                budget = self.equity * self._pct / 100.0
                 eff = float(self.data.Close[-1]) * (1.0 + self._cost_rate)
                 return max(math.floor(budget / eff) // self._lot
                            * self._lot, 0)
