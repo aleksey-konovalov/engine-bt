@@ -589,10 +589,11 @@ def test_missing_costs_defaults_match_explicit():
 
 
 def test_commission_999_bp_runs_1000_bp_rejected():
-    """Верхняя граница комиссии (ревью M2, п. 4.4): DSL разрешает
-    ≤ 1000 б.п., библиотека backtesting 0.6.6 исполняет строго < 1000
-    (её assert). 999 б.п. — результат; 1000 б.п. — явный отказ с
-    причиной, не падение с пустым stdout."""
+    """Верхняя граница комиссии (ревью M2, п. 4.4): контракт DSL — строго
+    < 1000 б.п., решение владельца 2026-12-02 совместило границу
+    с исполнимым пределом библиотеки backtesting 0.6.6. Граница живёт
+    в пиннутой схеме (exclusiveMaximum): 999 б.п. — результат; 1000 б.п. —
+    отказ на валидации паспорта, не падение с пустым stdout."""
     row = load("commission_lot_10")
     entry = {"op": "threshold_above",
              "operand": {"price": "close"}, "threshold": 99.0}
@@ -603,13 +604,14 @@ def test_commission_999_bp_runs_1000_bp_rejected():
 
     task_edge = _task(row, entry=entry,
                       costs={"commission_bp": 1000.0, "slippage_bp": 0.0})
-    with pytest.raises(TaskRejected, match="предел"):
+    with pytest.raises(TaskRejected, match="пиннутой схеме"):
         run_task(task_edge)
 
 
 def test_runner_commission_1000_bp_is_json_rejection_not_crash():
-    """Внешний CLI на 1000 б.п.: код 2 и JSON-ошибка в stdout (прежде —
-    AssertionError библиотеки, код 1, пустой stdout)."""
+    """Внешний CLI на 1000 б.п. (за границей контракта): код 2 и
+    JSON-ошибка в stdout — отказ валидации паспорта по пиннутой схеме
+    (прежде — AssertionError библиотеки, код 1, пустой stdout)."""
     row = load("commission_lot_10")
     task = _task(row, entry={"op": "threshold_above",
                              "operand": {"price": "close"}, "threshold": 99.0},
@@ -622,7 +624,7 @@ def test_runner_commission_1000_bp_is_json_rejection_not_crash():
             check=False, capture_output=True, text=True, cwd=".",
         )
         assert proc.returncode == 2
-        assert "предел" in json.loads(proc.stdout)["error"]
+        assert "пиннутой схеме" in json.loads(proc.stdout)["error"]
     finally:
         tmp.unlink(missing_ok=True)
 
