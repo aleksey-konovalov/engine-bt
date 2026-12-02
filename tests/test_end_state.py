@@ -106,6 +106,13 @@ def test_open_position_closes_at_last_close():
     assert result["metrics"]["total_return"] == pytest.approx(
         final_equity / 100_000.0 - 1.0
     )
+    # ревью M2, п. 3.2: принудительное закрытие входит в итог дня —
+    # последняя строка сигналов несёт позицию 0 (контракт BarSignal.position:
+    # «по итогам дня»); экспозиция по тем же позициям — день закрытия не
+    # «в рынке» (позиции баров 10..18 из 20 → 0.45), единое правило
+    # с обычным выходом
+    assert result["bar_signals"][-1]["position"] == 0
+    assert result["metrics"]["exposure"] == pytest.approx(0.45)
 
 
 def test_natural_exit_is_not_touched():

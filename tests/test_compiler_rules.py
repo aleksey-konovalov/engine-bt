@@ -143,9 +143,12 @@ def test_first_bar_signal_is_not_generated():
 
 
 def test_last_bar_signal_not_executed():
-    # сигнал последнего бара записан, но следующего открытия нет;
-    # percent 90 — запас против отмены приказа при гэпе вверх (конвенция 5,
-    # редакция 2026-12-01: при percent=100 гэп вверх отменяет приказ)
+    # сигнал последнего бара записан, но следующего открытия нет — нового
+    # входа он не даёт; открытая на конец периода позиция закрывается
+    # по последнему закрытию (правило 6), остаток последнего бара — 0
+    # (ревью M2, п. 3.2). percent 90 — запас против отмены приказа при
+    # гэпе вверх (конвенция 5, редакция 2026-12-01: при percent=100 гэп
+    # вверх отменяет приказ)
     row = load("uptrend_20")
     last_close = float(row["close"].iloc[-2])
     task = _task(row, entry={"op": "threshold_above",
@@ -153,9 +156,17 @@ def test_last_bar_signal_not_executed():
                              "threshold": last_close - 1.0},
                  position={"mode": "percent", "percent": 90.0})
     result = run_task(task)
-    # последний сигнал (бар 18) дал вход на открытие бара 19;
-    # сигнал бара 19 не исполняется вовсе
-    assert result["bar_signals"][-1]["position"] > 0
+    # сигнал бара 19 записан, но исполнения нет: сделка одна, её выход —
+    # принудительное закрытие конца периода, не открытие несуществующего
+    # следующего бара
+    assert result["bar_signals"][-1]["entry_signal"] is True
+    assert result["metrics"]["trades_count"] == 1
+    assert result["trades"][0]["exit_date"] == \
+        row.index[-1].date().isoformat()
+    assert result["trades"][0]["exit_price"] == pytest.approx(
+        float(row["close"].iloc[-1])
+    )
+    assert result["bar_signals"][-1]["position"] == 0
 
 
 def test_stop_rule_exits_next_open():
@@ -360,7 +371,9 @@ def test_reference_sma_cross_run_answers():
     assert result["trades"][1]["quantity"] == 670
     assert m["total_return"] == pytest.approx(-0.816865, abs=1e-5)
     assert m["buyhold_return"] == pytest.approx(0.023465, abs=1e-5)
-    assert m["exposure"] == pytest.approx(0.423333, abs=1e-5)
+    # 126/300: последняя сделка закрывается концом периода, день закрытия
+    # больше не «в рынке» (ревью M2, п. 3.2; было 127/300)
+    assert m["exposure"] == pytest.approx(0.42, abs=1e-5)
 
 
 def test_reference_uptrend_answers():
@@ -479,3 +492,193 @@ def test_runner_rejects_wrong_version_via_exit_code():
         assert "schema_version" in json.loads(proc.stdout)["error"]
     finally:
         tmp.unlink(missing_ok=True)
+
+
+# --- правки по ревью приёмки M2 (2026-12-02) ----------------------------------
+
+
+@pytest.mark.parametrize("percent,expected", [
+    (29.0, 290), (57.0, 570), (58.0, 580), (100.0, 1000),
+])
+def test_percent_order_keeps_exact_budget(percent, expected):
+    """Порядок денежных операций (ревью M2, п. 3.1): бюджет =
+    (капитал × percent) / 100 — умножение вперёд деления. Прежний порядок
+    «percent/100 → × капитал» давал 28999.999… на 29 %, двойной floor
+    оставлял 280 вместо 290 бумаг (лот 10)."""
+    row = load("commission_lot_10")
+    task = _task(row, entry={"op": "threshold_above",
+                             "operand": {"price": "close"}, "threshold": 99.0},
+                 position={"mode": "percent", "percent": percent},
+                 lot_size=10)
+    result = run_task(task)
+    assert result["trades"][0]["quantity"] == expected
+
+
+def test_percent_budget_below_lot_boundary_buys_no_extra_lot():
+    """Контроль границы лота (ревью M2, п. 3.1): бюджет 28 950 (28,95 %)
+    → floor 289 бумаг → 280 к лотам 10 — лишний лот не покупается."""
+    row = load("commission_lot_10")
+    task = _task(row, entry={"op": "threshold_above",
+                             "operand": {"price": "close"}, "threshold": 99.0},
+                 position={"mode": "percent", "percent": 28.95},
+                 lot_size=10)
+    result = run_task(task)
+    assert result["trades"][0]["quantity"] == 280
+
+
+@pytest.mark.parametrize("operand", [{"ema": 50}, {"rsi": 14}, {"sma": 50}])
+def test_indicator_warmup_no_early_signal_short_row(operand):
+    """Прогрев индикаторов (ревью M2, п. 3.3): на 10 барах по 100 истории
+    меньше окна — значений индикатора нет, сигнала нет; прежде EMA выдавала
+    значение со второго бара, а RSI при нулевом убытке сразу становилась
+    100. SMA(50) — контроль: всегда без сделок."""
+    row = load("commission_lot_10")
+    task = _task(row, entry={"op": "threshold_above",
+                             "operand": operand, "threshold": 90.0})
+    result = run_task(task)
+    assert result["trades"] == []
+    assert not any(signal["entry_signal"] for signal in result["bar_signals"])
+
+
+@pytest.mark.parametrize("operand,first_bar", [
+    ({"ema": 10}, 9), ({"rsi": 14}, 14),
+])
+def test_indicator_first_signal_not_before_warmup(operand, first_bar):
+    """Длинный ряд: первый сигнал — не раньше полного окна индикатора
+    (ревью M2, п. 3.3). EMA(10) — первое значение на 10-м баре (индекс 9),
+    RSI(14) — на 15-м (индекс 14: первый diff — NaN, окно копит с него);
+    исполнение — открытие следующего бара. percent 90 — запас против
+    отмены приказа при гэпе вверх растущего ряда."""
+    row = load("uptrend_20")
+    task = _task(row, entry={"op": "threshold_above",
+                             "operand": operand, "threshold": 90.0},
+                 position={"mode": "percent", "percent": 90.0})
+    result = run_task(task)
+    signals = result["bar_signals"]
+    assert not any(signal["entry_signal"] for signal in signals[:first_bar])
+    assert signals[first_bar]["entry_signal"] is True
+    assert result["trades"][0]["entry_date"] == \
+        row.index[first_bar + 1].date().isoformat()
+
+
+def test_unknown_task_version_rejected():
+    """Чужая версия конверта — явный отказ, как у монорепо (ревью M2,
+    п. 4.3): task-v9 не исполняется молча."""
+    row = load("commission_lot_10")
+    task = _task(row, entry={"op": "threshold_above",
+                             "operand": {"price": "close"}, "threshold": 99.0})
+    task["schema_version"] = "task-v9"
+    with pytest.raises(TaskRejected, match="несовпадение schema_version"):
+        run_task(task)
+
+
+def test_missing_costs_defaults_match_explicit():
+    """Паспорт без costs — умолчания DSL 10/5 б.п. (ревью M2, п. 4.3):
+    результат равен паспорту с явно записанными умолчаниями."""
+    row = load("commission_lot_10")
+    entry = {"op": "threshold_above",
+             "operand": {"price": "close"}, "threshold": 99.0}
+    task = _task(row, entry=entry,
+                 costs={"commission_bp": 10.0, "slippage_bp": 5.0})
+    result_explicit = run_task(task)
+    task_default = _task(row, entry=entry)
+    del task_default["passport"]["costs"]
+    result_default = run_task(task_default)
+    assert json.dumps(result_default, sort_keys=True) == \
+        json.dumps(result_explicit, sort_keys=True)
+
+
+def test_commission_999_bp_runs_1000_bp_rejected():
+    """Верхняя граница комиссии (ревью M2, п. 4.4): DSL разрешает
+    ≤ 1000 б.п., библиотека backtesting 0.6.6 исполняет строго < 1000
+    (её assert). 999 б.п. — результат; 1000 б.п. — явный отказ с
+    причиной, не падение с пустым stdout."""
+    row = load("commission_lot_10")
+    entry = {"op": "threshold_above",
+             "operand": {"price": "close"}, "threshold": 99.0}
+    task = _task(row, entry=entry, costs={"commission_bp": 999.0,
+                                          "slippage_bp": 0.0})
+    result = run_task(task)
+    assert result["metrics"]["trades_count"] == 1
+
+    task_edge = _task(row, entry=entry,
+                      costs={"commission_bp": 1000.0, "slippage_bp": 0.0})
+    with pytest.raises(TaskRejected, match="предел"):
+        run_task(task_edge)
+
+
+def test_runner_commission_1000_bp_is_json_rejection_not_crash():
+    """Внешний CLI на 1000 б.п.: код 2 и JSON-ошибка в stdout (прежде —
+    AssertionError библиотеки, код 1, пустой stdout)."""
+    row = load("commission_lot_10")
+    task = _task(row, entry={"op": "threshold_above",
+                             "operand": {"price": "close"}, "threshold": 99.0},
+                 costs={"commission_bp": 1000.0, "slippage_bp": 0.0})
+    tmp = Path("tests/_task_commission.json")
+    tmp.write_text(json.dumps(task), encoding="utf-8")
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-m", "engine_bt.runner", "--file", str(tmp)],
+            check=False, capture_output=True, text=True, cwd=".",
+        )
+        assert proc.returncode == 2
+        assert "предел" in json.loads(proc.stdout)["error"]
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def test_duplicate_dates_rejected_before_run():
+    """Дубли торгового дня — явный отказ до расчёта (ревью M2, п. 4.6):
+    прежде отсортированные дубли проходили и ломали исполнение."""
+    row = load("commission_lot_10")
+    task = _task(row, entry={"op": "threshold_above",
+                             "operand": {"price": "close"}, "threshold": 99.0})
+    dates = task["candles"]["dates"]
+    dates[1] = dates[0]
+    with pytest.raises(TaskRejected, match="дубли даты"):
+        run_task(task)
+
+
+def _stop_gap_row() -> pd.DataFrame:
+    """Ряд с гэпом через уровень стопа: вход по порогу (close 110 бара 3,
+    исполнение open 115 бара 4), затем обрыв — закрытие бара 7 ниже уровня
+    стопа, открытие бара 8 ещё ниже (через уровень, худшая цена выхода)."""
+    dates = pd.bdate_range("2015-01-05", periods=9)
+    opens = [100.0, 100.0, 100.0, 110.0, 115.0, 120.0, 90.0, 85.0, 50.0]
+    closes = [100.0, 100.0, 100.0, 110.0, 115.0, 120.0, 90.0, 85.0, 80.0]
+    return pd.DataFrame(
+        {
+            "open": opens,
+            "high": [max(o, c) + 0.5 for o, c in zip(opens, closes)],
+            "low": [min(o, c) - 0.5 for o, c in zip(opens, closes)],
+            "close": closes,
+            "volume": [1000.0] * 9,
+        },
+        index=dates,
+    )
+
+
+def test_stop_gap_through_level_exits_at_worse_open():
+    """Гэп через стоп (ревью M2, п. 4.2): конвенция «стоп исполняется по
+    открытой цене следующего бара» — при гэпе вниз цена выхода хуже уровня
+    стопа, выход по открытию, не по уровню. percent 90 — запас против
+    отмены приказа при гэпе вверх 110 → 115 (размер от close 110)."""
+    row = _stop_gap_row()
+    task = _task(row, entry={"op": "threshold_above",
+                             "operand": {"price": "close"}, "threshold": 104.0},
+                 exit_={"op": "stop", "percent": 25.0},
+                 position={"mode": "percent", "percent": 90.0})
+    result = run_task(task)
+    assert len(result["trades"]) == 1
+    trade = result["trades"][0]
+    # сигнал бара 3 (close 110 > 104), вход бар 4 по open 115; размер от
+    # close сигнала: floor(90000/110) = 818
+    assert trade["entry_date"] == row.index[4].date().isoformat()
+    assert trade["entry_price"] == pytest.approx(115.0)
+    assert trade["quantity"] == 818
+    # уровень стопа 115×0.75 = 86.25: close бара 7 (85) ниже — сигнал,
+    # исполнение по open бара 8 (50) — хуже уровня, гэп прошёл через стоп
+    stop_level = 115.0 * (1.0 - 25.0 / 100.0)
+    assert trade["exit_date"] == row.index[8].date().isoformat()
+    assert trade["exit_price"] == pytest.approx(50.0)
+    assert trade["exit_price"] < stop_level

@@ -67,3 +67,12 @@ def test_none_becomes_nan_in_bt_frame():
     frame = _candles_frame(task)
     assert frame["Volume"].isna().all()
     assert frame["Volume"].dtype == float
+
+
+def test_duplicate_dates_rejected():
+    """Дубли торгового дня — отказ до расчёла (ревью M2, п. 4.6):
+    отсортированность дубли пропускает, уникальность — нет."""
+    candles = _candles(dates=["2024-01-01", "2024-01-01",
+                              "2024-01-02", "2024-01-03", "2024-01-04"])
+    with pytest.raises(ValidationError, match="дубли даты"):
+        CandleData.model_validate(candles)

@@ -117,6 +117,13 @@ class CandleData(BaseModel):
             raise TaskRejected(
                 "нулевой или отрицательный объём — день неликвиден"
             )
+        if len(set(self.dates)) != len(self.dates):
+            # ревью M2, п. 4.6: повтор торгового дня — отказ до расчёта;
+            # отсортированность дубли пропускает, поэтому отдельная
+            # проверка уникальности
+            raise TaskRejected(
+                "дубли даты свечей: торговый день встречается дважды"
+            )
         if self.dates != sorted(self.dates):
             raise TaskRejected("даты свечей не отсортированы")
         return self

@@ -29,6 +29,7 @@ from engine_bt.compiler_bt import compile_strategy
 from engine_bt.metrics_bt import buyhold_return as bh_return
 from engine_bt.metrics_bt import compute_all
 from engine_bt.models import (
+    TASK_SCHEMA_VERSION,
     BacktestResult,
     BacktestTask,
     TaskRejected,
@@ -55,6 +56,26 @@ def _candles_frame(task: BacktestTask) -> pd.DataFrame:
     )
 
 
+def _with_defaults(passport: dict) -> dict:
+    """Копия паспорта с умолчаниями DSL: costs необязателен, умолчания —
+    10 б.п. комиссия и 5 б.п. проскальзывание (contracts.dsl.Costs, решение
+    владельца 2026-11-25). Ревью M2 п. 4.3: сокращённый валидный паспорт
+    даёт тот же результат, что паспорт с явными умолчаниями."""
+    filled = dict(passport)
+    costs = dict(filled.get("costs") or {})
+    costs.setdefault("commission_bp", 10.0)
+    costs.setdefault("slippage_bp", 5.0)
+    filled["costs"] = costs
+    return filled
+
+
+COMMISSION_LIB_LIMIT_FRACTION = 0.1
+"""Предел библиотеки backtesting 0.6.6: комиссия строго < 10% оборота
+(assert в _Broker.__init__, 1000 б.п. == 0.1). DSL разрешает 1000 б.п.
+включительно — до решения владельца о границе контракта движок отвечает
+на 1000 б.п. явным отказом, а не падением библиотеки (ревью M2, п. 4.4)."""
+
+
 def run_task(task_payload: dict) -> dict:
     """Исполнить задачу бэктеста и вернуть результат в формате контракта.
 
@@ -66,16 +87,34 @@ def run_task(task_payload: dict) -> dict:
         raise TaskRejected(
             f"задача не прошла структурную валидацию: {exc}"
         ) from exc
+    if task.schema_version != TASK_SCHEMA_VERSION:
+        # ревью M2, п. 4.3: чужая версия конверта — явный отказ, как у
+        # монорепо (execute._parse_task), не молчаливый разбор
+        raise TaskRejected(
+            f"несовпадение schema_version задачи: {task.schema_version!r}, "
+            f"ожидается {TASK_SCHEMA_VERSION!r} — явный отказ"
+        )
     validate_passport(task.passport)
+    passport = _with_defaults(task.passport)
     frame = _candles_frame(task)
 
     from backtesting import Backtest
 
-    strategy_class = compile_strategy(task.passport)
-    commission = task.passport["costs"]["commission_bp"] / 10_000.0
-    spread = task.passport["costs"]["slippage_bp"] / 10_000.0
-    capital = float(task.passport["capital"])
-    lot = int(task.passport.get("lot_size", 1))
+    strategy_class = compile_strategy(passport)
+    commission_bp = passport["costs"]["commission_bp"]
+    spread_bp = passport["costs"]["slippage_bp"]
+    commission = commission_bp / 10_000.0
+    if commission >= COMMISSION_LIB_LIMIT_FRACTION:
+        # граница библиотеки: >= 1000 б.п. падает её assert'ом (код 1,
+        # пустой stdout); превращаем в явный отказ задачи
+        raise TaskRejected(
+            f"комиссия {commission_bp:g} б.п. — за исполнимым пределом "
+            f"библиотеки backtesting 0.6.6 (строго < 1000 б.п.); граница "
+            f"DSL ≤ 1000 б.п. — к решению владельца (ревью M2, п. 4.4)"
+        )
+    spread = spread_bp / 10_000.0
+    capital = float(passport["capital"])
+    lot = int(passport.get("lot_size", 1))
 
     bt = Backtest(
         frame, strategy_class, cash=capital, commission=commission,
@@ -147,8 +186,15 @@ def run_task(task_payload: dict) -> dict:
         }
         for ts, row in zip(equity.index, collector.itertuples(), strict=True)
     ]
+    if open_trades:
+        # ревью M2, п. 3.2: принудительное закрытие входит в итог дня —
+        # последняя строка bar_signals несёт позицию 0 (контракт
+        # BarSignal.position: «по итогам дня»); экспозиция считается по
+        # тем же позициям: день закрытия не «в рынке» — единое правило
+        # с обычным выходом (позиция в конце дня исполнения — 0)
+        bar_signals[-1] = {**bar_signals[-1], "position": 0}
 
-    positions = [int(row.position) for row in collector.itertuples()]
+    positions = [point["position"] for point in bar_signals]
     first_open = float(frame["Open"].iloc[0])
     last_close = float(frame["Close"].iloc[-1])
     buyhold = bh_return(capital, first_open, last_close, lot, spread, commission)
