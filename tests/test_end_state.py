@@ -153,3 +153,21 @@ def test_zero_costs_end_state_exact():
     assert result["equity_curve"][-1]["equity"] == pytest.approx(
         cash_left + 105.0 * qty
     )
+
+
+def test_calendar_gaps_carry_marks_without_candles():
+    row = _row(falls_back=False)
+    calendar = row.index.strftime("%Y-%m-%d").tolist()
+    calendar.append("2024-01-29")
+    row = row.drop(row.index[12])
+
+    result = run_task({**_task(row, ENTRY), "calendar": calendar})
+
+    assert [point["date"] for point in result["equity_curve"]] == calendar
+    gap = result["bar_signals"][12]
+    assert not gap["entry_signal"] and not gap["exit_signal"]
+    assert gap["position"] > 0
+    assert result["equity_curve"][12]["equity"] == result["equity_curve"][11]["equity"]
+    assert result["trades"][0]["exit_date"] == calendar[-2]
+    assert result["bar_signals"][-1]["position"] == 0
+    assert result["metrics"]["exposure"] == pytest.approx(9 / 21)

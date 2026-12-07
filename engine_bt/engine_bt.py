@@ -21,6 +21,8 @@ bt-семантика издержек (проверена прогоном 0.6.
 
 from __future__ import annotations
 
+from datetime import date
+
 import numpy as np
 import pandas as pd
 from pydantic import ValidationError
@@ -98,6 +100,11 @@ def run_task(task_payload: dict) -> dict:
         )
     validate_passport(task.passport)
     passport = _with_defaults(task.passport)
+    if task.calendar is not None:
+        period = passport["period"]
+        if (task.calendar[0] < date.fromisoformat(period["from"])
+                or task.calendar[-1] > date.fromisoformat(period["to"])):
+            raise TaskRejected("календарь выходит за период паспорта")
     frame = _candles_frame(task)
 
     from backtesting import Backtest
@@ -199,15 +206,34 @@ def run_task(task_payload: dict) -> dict:
         # с обычным выходом (позиция в конце дня исполнения — 0)
         bar_signals[-1] = {**bar_signals[-1], "position": 0}
 
+    if task.calendar is not None:
+        observed = {
+            point["date"]: (point, signal)
+            for point, signal in zip(equity_curve, bar_signals, strict=True)
+        }
+        equity_curve = []
+        bar_signals = []
+        mark, position = capital, 0
+        for day in task.calendar:
+            key = day.isoformat()
+            if key in observed:
+                point, signal = observed[key]
+                mark, position = point["equity"], signal["position"]
+            else:
+                point = {"date": key, "equity": mark}
+                signal = {
+                    "date": key, "entry_signal": False, "exit_signal": False, "position": position,
+                }
+            equity_curve.append(point)
+            bar_signals.append(signal)
+
     positions = [point["position"] for point in bar_signals]
     first_open = float(frame["Open"].iloc[0])
     last_close = float(frame["Close"].iloc[-1])
     buyhold = bh_return(capital, first_open, last_close, lot, spread, commission)
     metrics = compute_all(
-        equity_curve=[
-            (ts.date(), point["equity"])
-            for ts, point in zip(equity.index, equity_curve, strict=True)
-        ],
+        equity_curve=[(date.fromisoformat(point["date"]), point["equity"])
+                      for point in equity_curve],
         trade_pnls=[float(t.pnl) for t in trades],
         positions=positions,
         capital=capital,

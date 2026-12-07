@@ -141,6 +141,17 @@ class BacktestTask(BaseModel):
     passport: dict[str, Any]
     data_slice_version: str = ""
     candles: CandleData
+    calendar: list[date] | None = None
+
+    @model_validator(mode="after")
+    def _check_calendar(self) -> BacktestTask:
+        if self.calendar is None:
+            return self
+        if not self.calendar or self.calendar != sorted(set(self.calendar)):
+            raise TaskRejected("даты календаря должны строго возрастать")
+        if not set(map(date.fromisoformat, self.candles.dates)).issubset(self.calendar):
+            raise TaskRejected("календарь не покрывает все даты свечей")
+        return self
 
 
 # --- результат: формат, совместимый с contracts.backtest_result монорепо ----
