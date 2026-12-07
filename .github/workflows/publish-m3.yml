@@ -33,9 +33,21 @@ jobs:
             --tag "$IMAGE" .
       - name: Test release image offline
         run: docker run --rm --network none "$IMAGE" /app/.venv/bin/python -m pytest -q
-      - name: Publish tested image
+      - name: Sign in to GHCR
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
-          docker push "$IMAGE"
+      - name: Publish tested image
+        run: |
+          if docker push "$IMAGE" > "$RUNNER_TEMP/engine-publish.log" 2>&1; then
+            cat "$RUNNER_TEMP/engine-publish.log"
+          else
+            cat "$RUNNER_TEMP/engine-publish.log"
+            if grep -Eiq 'denied:|permission_denied|insufficient_scope|unauthorized' "$RUNNER_TEMP/engine-publish.log"; then
+              echo '::error title=GHCR package write access::GHCR denied pushing to the existing engine-bt package. Check Manage Actions access for the engine-bt repository.'
+            else
+              echo '::error title=GHCR push failed::The registry did not accept the image push. Review the publish step log.'
+            fi
+            exit 1
+          fi
