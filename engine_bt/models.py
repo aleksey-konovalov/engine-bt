@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import jsonschema
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 SCHEMA_PATH = Path(__file__).resolve().parent.parent / "schemas" / "dsl-v1.schema.json"
 TASK_SCHEMA_VERSION = "task-v1"
@@ -143,11 +143,24 @@ class BacktestTask(BaseModel):
     candles: CandleData
     calendar: list[date] | None = None
 
+    @field_validator("calendar", mode="before")
+    @classmethod
+    def _parse_calendar(cls, raw: Any) -> list[date]:
+        if not isinstance(raw, list) or not raw:
+            raise TaskRejected("календарь задачи: требуется непустой список дат")
+        try:
+            dates = [date.fromisoformat(day) for day in raw]
+        except (TypeError, ValueError) as exc:
+            raise TaskRejected("некорректные даты календаря задачи") from exc
+        if any(raw_day != day.isoformat() for raw_day, day in zip(raw, dates, strict=True)):
+            raise TaskRejected("даты календаря должны иметь формат YYYY-MM-DD")
+        return dates
+
     @model_validator(mode="after")
     def _check_calendar(self) -> BacktestTask:
         if self.calendar is None:
             return self
-        if not self.calendar or self.calendar != sorted(set(self.calendar)):
+        if self.calendar != sorted(set(self.calendar)):
             raise TaskRejected("даты календаря должны строго возрастать")
         if not set(map(date.fromisoformat, self.candles.dates)).issubset(self.calendar):
             raise TaskRejected("календарь не покрывает все даты свечей")

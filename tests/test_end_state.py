@@ -10,7 +10,7 @@
 import pandas as pd
 import pytest
 
-from engine_bt.engine_bt import run_task
+from engine_bt.engine_bt import TaskRejected, run_task
 
 COMMISSION_BP = 10  # 0.1 % оборота
 
@@ -171,3 +171,17 @@ def test_calendar_gaps_carry_marks_without_candles():
     assert result["trades"][0]["exit_date"] == calendar[-2]
     assert result["bar_signals"][-1]["position"] == 0
     assert result["metrics"]["exposure"] == pytest.approx(9 / 21)
+
+
+@pytest.mark.parametrize("encoding", ["null", "timestamp", "datetime", "compact"])
+def test_calendar_requires_iso_date_strings(encoding):
+    row = _row(falls_back=False)
+    dates = row.index
+    calendar = {
+        "null": None,
+        "timestamp": [int(day.timestamp()) for day in dates],
+        "datetime": [day.isoformat() for day in dates],
+        "compact": dates.strftime("%Y%m%d").tolist(),
+    }[encoding]
+    with pytest.raises(TaskRejected, match="календар"):
+        run_task({**_task(row, ENTRY), "calendar": calendar})
