@@ -1,0 +1,41 @@
+name: Publish M3 engine image
+
+on:
+  push:
+    branches: [feature/m3-calendar]
+    paths: [.github/workflows/publish-m3.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    if: github.repository == 'aleksey-konovalov/engine-bt'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    env:
+      ENGINE_REF: f0995861b6715c0b6970a686bf8680ca12c18368
+      IMAGE: ghcr.io/aleksey-konovalov/engine-bt:m3-f099586
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ env.ENGINE_REF }}
+          persist-credentials: false
+      - name: Build exact engine revision
+        run: |
+          test "$(git rev-parse HEAD)" = "$ENGINE_REF"
+          docker build --platform linux/amd64 \
+            --label org.opencontainers.image.source=https://github.com/aleksey-konovalov/engine-bt \
+            --label "org.opencontainers.image.revision=$ENGINE_REF" \
+            --tag "$IMAGE" .
+      - name: Test release image offline
+        run: docker run --rm --network none "$IMAGE" /app/.venv/bin/python -m pytest -q
+      - name: Publish tested image
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE"
