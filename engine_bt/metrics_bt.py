@@ -66,19 +66,21 @@ def volatility(equity: list[float]) -> float:
     return math.sqrt(var) * math.sqrt(ANNUALIZATION_DAYS)
 
 
-def sharpe(equity: list[float]) -> float:
+def sharpe(equity: list[float]) -> float | None:
+    """Разброса доходностей нет (кривая постоянна — на практике 0 сделок) —
+    None: оценки нет (веха M9 монорепо, этап 3), не ноль."""
     rets = log_returns(equity)
     if len(rets) < 2:
-        return 0.0
+        return None
     mean = sum(rets) / len(rets)
     var = sum((x - mean) ** 2 for x in rets) / (len(rets) - 1)
     std = math.sqrt(var)
-    return 0.0 if std == 0 else mean / std * math.sqrt(ANNUALIZATION_DAYS)
+    return None if std == 0 else mean / std * math.sqrt(ANNUALIZATION_DAYS)
 
 
-def win_rate(pnls: list[float]) -> float:
+def win_rate(pnls: list[float]) -> float | None:
     if not pnls:
-        return 0.0
+        return None
     return sum(1 for p in pnls if p > 0) / len(pnls)
 
 
@@ -108,6 +110,8 @@ def buyhold_return(capital: float, first_open: float, last_close: float,
 def compute_all(equity_curve: list[tuple[date, float]],
                 trade_pnls: list[float], positions: list[int],
                 capital: float, buyhold: float) -> dict[str, float | int | str | None]:
+    """Метрики результата; sharpe/win_rate — None без данных (этап 3 вехи
+    M9 монорепо): гейт сверяет None против None как равные."""
     eq = [e for _, e in equity_curve]
     dd, dd_start, dd_end = max_drawdown(eq)
     total = total_return(eq, capital)

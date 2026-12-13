@@ -272,9 +272,12 @@ class Metrics(BaseModel):
     drawdown_start: str | None = None
     drawdown_end: str | None = None
     volatility: float
-    sharpe: float
+    sharpe: float | None = None
+    """None — оценки нет: разброса дневных доходностей нет (веха M9
+    монорепо, этап 3 — «нет оценки» вместо нуля)."""
     trades_count: int = Field(ge=0)
-    win_rate: float
+    win_rate: float | None = None
+    """None — сделок нет, оценка невозможна (веха M9 монорепо, этап 3)."""
     exposure: float
     buyhold_return: float
     buyhold_diff: float
