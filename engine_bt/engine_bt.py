@@ -17,6 +17,13 @@ bt-семантика издержек (проверена прогоном 0.6.
 конвенции и векторной половины (факт 2026-11-26); обёртка закрывает
 позиция сама (finalize_trades=False + синтетический выход) — правка
 2026-12-01, решение владельца (правки engine-bt разрешены).
+
+Журнал приказов (решение владельца 2026-12-14, веха M9): прогон идёт через
+`BudgetBacktest` — брокер считает размер приказа «по бюджету» по
+фактическому открытию целевого дня и ведёт журнал (engine_bt/broker.py);
+обёртка дописывает в журнал неисполненные до конца периода приказы входа
+и закрытие конца периода, затем сортирует записи по дню решения — тот же
+порядок, что в векторной половине.
 """
 
 from __future__ import annotations
@@ -27,6 +34,7 @@ import numpy as np
 import pandas as pd
 from pydantic import ValidationError
 
+from engine_bt.broker import BudgetBacktest, OrderSizing
 from engine_bt.compiler_bt import compile_strategy
 from engine_bt.metrics_bt import buyhold_return as bh_return
 from engine_bt.metrics_bt import compute_all
@@ -34,6 +42,7 @@ from engine_bt.models import (
     TASK_SCHEMA_VERSION,
     BacktestResult,
     BacktestTask,
+    OrderRecord,
     TaskRejected,
     Trade,
     validate_passport,
@@ -107,8 +116,6 @@ def run_task(task_payload: dict) -> dict:
             raise TaskRejected("календарь выходит за период паспорта")
     frame = _candles_frame(task)
 
-    from backtesting import Backtest
-
     strategy_class = compile_strategy(passport)
     commission_bp = passport["costs"]["commission_bp"]
     spread_bp = passport["costs"]["slippage_bp"]
@@ -128,14 +135,21 @@ def run_task(task_payload: dict) -> dict:
     capital = float(passport["capital"])
     lot = int(passport.get("lot_size", 1))
 
-    bt = Backtest(
+    bt = BudgetBacktest(
         frame, strategy_class, cash=capital, commission=commission,
         spread=spread, margin=1.0, trade_on_close=False, hedging=False,
         exclusive_orders=True, finalize_trades=False,
+        # ставка издержек входа — то же выражение, что в векторной половине
+        # (engine_vector._order_size): иначе границы лотов разойдутся на
+        # последнем бите float
+        sizing=OrderSizing(
+            lot=lot, cost_rate=(spread_bp + commission_bp) / 10_000.0,
+        ),
     )
     stats = bt.run()
     strategy = stats["_strategy"]
     collector: pd.DataFrame = strategy.collector.full_series()
+    broker = strategy._broker
 
     equity = stats["_equity_curve"]["Equity"]
     last_close = float(frame["Close"].iloc[-1])
@@ -206,6 +220,23 @@ def run_task(task_payload: dict) -> dict:
         # с обычным выходом (позиция в конце дня исполнения — 0)
         bar_signals[-1] = {**bar_signals[-1], "position": 0}
 
+    # журнал приказов: не дошедшие до исполнения входы — «не исполнен»;
+    # синтетическое закрытие конца периода — выход с пометкой причины
+    broker.expire_pending()
+    if open_trades:
+        broker.journal.append({
+            "kind": "exit", "side": "sell",
+            "signal_date": equity.index[-1].date().isoformat(),
+            "exec_date": equity.index[-1].date().isoformat(),
+            "status": "executed", "reason": "period_end",
+            "quantity": quantity, "price": last_close,
+        })
+    orders = [
+        OrderRecord(**entry) for entry in sorted(
+            broker.journal, key=lambda entry: entry["signal_date"],
+        )
+    ]
+
     if task.calendar is not None:
         observed = {
             point["date"]: (point, signal)
@@ -246,6 +277,7 @@ def run_task(task_payload: dict) -> dict:
         trades=trades,
         equity_curve=equity_curve,
         bar_signals=bar_signals,
+        orders=orders,
         metrics=metrics,
     )
     return result.model_dump()

@@ -198,6 +198,34 @@ class BarSignal(BaseModel):
     position: int = Field(ge=0)
 
 
+class OrderRecord(BaseModel):
+    """Запись журнала приказов — та же форма, что `OrderRecord` в
+    contracts.backtest_result монорепо (обе половины пишут журнал по одним
+    правилам, сверку ведёт gate). Причина — кодом: текст для отчёта
+    собирается из кода и чисел записи."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["entry", "exit"]
+    side: Literal["buy", "sell"]
+    signal_date: str
+    exec_date: str | None = None
+    status: Literal["executed", "cancelled", "expired"]
+    quantity: int = Field(default=0, ge=0)
+    price: float | None = None
+    reason: (
+        Literal["insufficient_funds", "budget_below_lot", "size_below_lot",
+                "period_end"]
+        | None
+    ) = None
+    planned_quantity: int | None = Field(default=None, ge=0)
+    ref_close: float | None = None
+    open_price: float | None = None
+    budget: float | None = Field(default=None, ge=0)
+    cost: float | None = Field(default=None, ge=0)
+    cash: float | None = Field(default=None, ge=0)
+
+
 class Metrics(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -246,6 +274,7 @@ class BacktestResult(BaseModel):
     trades: list[Trade] = Field(default_factory=list)
     equity_curve: list[EquityPoint] = Field(default_factory=list)
     bar_signals: list[BarSignal] = Field(default_factory=list)
+    orders: list[OrderRecord] = Field(default_factory=list)
     metrics: Metrics
     crosscheck: CrosscheckStatus = CrosscheckStatus()
 
@@ -262,6 +291,7 @@ __all__ = [
     "EquityPoint",
     "GateTolerances",
     "Metrics",
+    "OrderRecord",
     "TaskRejected",
     "Trade",
     "load_pinned_schema",

@@ -1,0 +1,271 @@
+"""Брокер с приказом «купить по бюджету» и журналом приказов.
+
+Решение владельца 2026-12-14 (веха M9): размер позиции в percent-режиме
+считается по фактическому открытию целевого дня, а каждый приказ, который
+не смог исполниться, попадает в журнал с причиной и числами — сигнал больше
+не «сгорает» молча. Прежняя редакция считала размер по закрытию бара
+сигнала, и брокер библиотеки отменял приказ целиком, если акция открылась
+выше запаса на комиссию и проскальзывание: при 100 % капитала на утреннем
+гэпе терялась половина входов.
+
+Библиотека backtesting.py 0.6.6 не правится: `Backtest.run` строит брокера
+из `Backtest._broker`, и `BudgetBacktest` подставляет туда `BudgetBroker`.
+Брокер добавляет к библиотечному три вещи:
+- приказ входа в percent-режиме (`BudgetOrder`) несёт бюджет, а не размер:
+  `size` вычисляется на открытии целевого дня — как реальный приказ «купить
+  на сумму»; маржу, комиссию и открытие сделки по-прежнему проверяет и
+  делает библиотечный `_process_orders`;
+- приказ, которому бюджета нет даже на один лот, снимается до вызова
+  библиотеки (её проверка маржи делила бы комиссию на нулевой размер);
+- каждый приказ пишется в `journal` с исходом: исполнен, отменён брокером
+  из-за нехватки средств (штучный режим) или не дошёл до исполнения.
+
+Сведения дня решения хранятся на самом приказе (`Order.intent`), а не
+в словаре по id: id освобождённого объекта интерпретатор переиспользует.
+Приказы выхода библиотека создаёт сама, минуя `new_order` (`Trade.close`),
+поэтому их день решения стратегия сообщает брокеру явным `note_exit`.
+
+Формула размера и порядок операций — те же, что в векторной половине
+(`engine_vector._order_size` монорепо): бюджет считается «капитал ×
+percent / 100» (умножение вперёд деления), расхождение ловит gate.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from datetime import date
+from functools import partial
+
+from backtesting.backtesting import Backtest, Order, _Broker
+
+
+@dataclass(frozen=True)
+class OrderSizing:
+    """Параметры приказа «по бюджету»: лот паспорта и ставка издержек входа
+    (проскальзывание + комиссия) / 10000. Долю капитала приказ приносит с
+    собой — она известна стратегии в день решения."""
+
+    lot: int
+    cost_rate: float
+
+
+def size_for_budget(budget: float, price: float, lot: int,
+                    cost_rate: float) -> int:
+    """Максимум лотов, которые бюджет покупает по цене `price` с издержками
+    входа: round_lots(floor(budget / (price × (1 + cost_rate))), лот)."""
+    if budget <= 0:
+        return 0
+    return max(math.floor(budget / (price * (1.0 + cost_rate))) // lot * lot, 0)
+
+
+class BudgetOrder(Order):
+    """Рыночный приказ входа «купить по бюджету»: размер становится известен
+    только на открытии целевого дня — его назначает брокер перед
+    исполнением (`BudgetBroker._resolve_budget_orders`)."""
+
+    _size: float = 0.0
+
+    def __init__(self, broker: BudgetBroker, budget: float) -> None:
+        super().__init__(broker, 1.0)  # сторона — покупка; размер до открытия неизвестен
+        self.budget = budget
+
+    @property
+    def size(self) -> float:
+        return self._size
+
+    @size.setter
+    def size(self, value: float) -> None:
+        self._size = float(value)
+
+
+class BudgetBroker(_Broker):
+    """Брокер библиотеки с приказом «по бюджету» и журналом приказов.
+    Строится `BudgetBacktest`; стратегия подаёт вход через `place_entry`."""
+
+    def __init__(self, *, sizing: OrderSizing, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self._lot = sizing.lot
+        self._cost_rate = sizing.cost_rate
+        self.journal: list[dict] = []
+        self._exit_signal_date: str | None = None
+        """День решения приказа выхода, который стратегия подала последним:
+        библиотека создаёт этот приказ без вызова `new_order`."""
+
+    # --- подача приказов ----------------------------------------------------
+
+    def place_entry(self, *, signal_date: date, ref_close: float, cash: float,
+                    size: int | None, budget: float | None,
+                    planned: int) -> Order | None:
+        """Приказ входа, поданный по закрытию бара сигнала. `size=None` —
+        процентный режим: приказ «по бюджету», размер вычислит брокер на
+        открытии; иначе явный размер (штучный режим). Размер меньше лота —
+        приказ не подаётся, отмена пишется в журнал сразу."""
+        context = {
+            "signal_date": signal_date.isoformat(), "ref_close": ref_close,
+            "cash": cash, "budget": budget, "planned_quantity": planned,
+        }
+        if size is not None and size <= 0:
+            self.journal.append({
+                "kind": "entry", "side": "buy", "exec_date": None,
+                "status": "cancelled", "reason": "size_below_lot",
+                "quantity": 0, "price": None, "open_price": None, "cost": None,
+                **context,
+            })
+            return None
+        order = (
+            self._enqueue_budget_order(budget)
+            if size is None else super().new_order(size)
+        )
+        order.intent = context  # type: ignore[attr-defined]
+        return order
+
+    def note_exit(self, signal_date: date) -> None:
+        """Стратегия подала выход (`position.close()`) по сигналу этого дня."""
+        self._exit_signal_date = signal_date.isoformat()
+
+    def _enqueue_budget_order(self, budget: float) -> BudgetOrder:
+        """Как библиотечный `new_order` для самостоятельного рыночного
+        приказа: при exclusive_orders новый приказ снимает прочие
+        неконтингентные и закрывает открытые сделки."""
+        order = BudgetOrder(self, budget)
+        if self._exclusive_orders:
+            for other in self.orders:
+                if not other.is_contingent:
+                    other.cancel()
+            for trade in self.trades:
+                trade.close()
+        self.orders.append(order)
+        return order
+
+    # --- исполнение ---------------------------------------------------------
+
+    def _process_orders(self) -> None:
+        open_price = float(self._data._current_value("Open"))
+        self._resolve_budget_orders(open_price)
+        queued = list(self.orders)
+        super()._process_orders()
+        self._log_outcomes(queued, open_price)
+
+    def _resolve_budget_orders(self, open_price: float) -> None:
+        """Размер приказа «по бюджету» — по фактическому открытию целевого
+        дня. Бюджета нет на один лот — приказ снимается с записью в журнале;
+        иначе приказ получает размер, который брокер библиотеки проверяет
+        маржой и исполняет."""
+        for order in list(self.orders):
+            if not isinstance(order, BudgetOrder) or order.size > 0:
+                continue
+            size = size_for_budget(order.budget, open_price, self._lot,
+                                   self._cost_rate)
+            # страховка от шума float на границе: пока стоимость по формуле
+            # библиотеки не влезает в маржу — минус лот
+            while size > 0 and not self._affordable(size, open_price):
+                size -= self._lot
+            if size == 0:
+                self.orders.remove(order)
+                self.journal.append({
+                    "kind": "entry", "side": "buy",
+                    "exec_date": self._today().isoformat(),
+                    "status": "cancelled", "reason": "budget_below_lot",
+                    "quantity": 0, "price": None, "open_price": open_price,
+                    "cost": self._unit_cost(self._lot, open_price) * self._lot,
+                    **order.intent,
+                })
+                continue
+            order.size = size
+
+    def _log_outcomes(self, queued: list[Order], open_price: float) -> None:
+        """Приказы, обработанные библиотекой на этом открытии, — в журнал:
+        исполненные берут размер и цену из сделок брокера, не поданные в
+        сделку — отмена «нехватка средств»."""
+        opened = [t for t in self.trades if t.entry_bar == self._i]
+        closed = [t for t in self.closed_trades if t.exit_bar == self._i]
+        for order in queued:
+            if order in self.orders:
+                continue  # контингентный — библиотека оставила в очереди
+            today = self._today().isoformat()
+            if order.parent_trade is not None:
+                trade = closed[-1]
+                self.journal.append({
+                    "kind": "exit", "side": "sell", "exec_date": today,
+                    "status": "executed", "reason": None,
+                    "signal_date": self._exit_signal_date,
+                    "quantity": int(abs(trade.size)),
+                    "price": float(trade.exit_price), "ref_close": None,
+                    "open_price": None, "cost": None, "budget": None,
+                    "cash": None, "planned_quantity": None,
+                })
+                continue
+            if opened:
+                trade = opened[-1]
+                quantity = int(trade.size)
+                self.journal.append({
+                    "kind": "entry", "side": "buy", "exec_date": today,
+                    "status": "executed", "reason": None,
+                    "quantity": quantity, "price": float(trade.entry_price),
+                    "open_price": open_price,
+                    "cost": self._unit_cost(quantity, open_price) * quantity,
+                    **order.intent,
+                })
+                continue
+            # библиотека сняла приказ: стоимости не хватило (штучный режим)
+            quantity = int(abs(order.size))
+            self.journal.append({
+                "kind": "entry", "side": "buy", "exec_date": today,
+                "status": "cancelled", "reason": "insufficient_funds",
+                "quantity": 0, "price": None, "open_price": open_price,
+                "cost": self._unit_cost(quantity, open_price) * quantity,
+                **order.intent,
+            })
+
+    def expire_pending(self) -> None:
+        """После прогона: приказы входа, не дошедшие до исполнения (сигнал
+        в последний день), — в журнал со статусом «не исполнен»; очередь
+        очищается. Неисполненный выход не записывается: позицию закрывает
+        обёртка по правилу конца периода — эта запись и есть его исход."""
+        for order in list(self.orders):
+            if order.parent_trade is None:
+                self.journal.append({
+                    "kind": "entry", "side": "buy", "exec_date": None,
+                    "status": "expired", "reason": None, "quantity": 0,
+                    "price": None, "open_price": None, "cost": None,
+                    **order.intent,
+                })
+            self.orders.remove(order)
+
+    # --- вспомогательное ----------------------------------------------------
+
+    def _today(self) -> date:
+        return self._data.index[-1].date()
+
+    def _unit_cost(self, size: int, price: float) -> float:
+        """Стоимость одной бумаги по формуле библиотеки (backtesting.py,
+        `_process_orders`): цена с учётом spread + комиссия от сырой цены."""
+        return self._adjusted_price(size, price) \
+            + self._commission(size, price) / abs(size)
+
+    def _affordable(self, size: int, price: float) -> bool:
+        """Помещается ли приказ в маржу — то же условие, по которому
+        библиотека снимает приказ (нехватка средств)."""
+        return abs(size) * self._unit_cost(size, price) \
+            <= self.margin_available * self._leverage
+
+
+class BudgetBacktest(Backtest):
+    """`Backtest` с брокером `BudgetBroker`: точка подмены — `Backtest._broker`
+    (partial), из которого `run()` строит брокера на данных прогона."""
+
+    def __init__(self, *args, sizing: OrderSizing, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._broker = partial(
+            BudgetBroker, **self._broker.keywords, sizing=sizing,
+        )
+
+
+__all__ = [
+    "BudgetBacktest",
+    "BudgetBroker",
+    "BudgetOrder",
+    "OrderSizing",
+    "size_for_budget",
+]

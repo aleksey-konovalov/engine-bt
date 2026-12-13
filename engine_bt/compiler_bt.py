@@ -9,32 +9,29 @@ bt-механика сама даёт конвенцию «сигнал по з�
 начинает прогон с бара 1) — сигнал закрытия первого бара не генерируется;
 то же правило воспроизводит векторная половина (синхронизация половин).
 
-Размер позиции (новая редакция конвенции 5 — решение владельца
-2026-12-01, выравнивание семантики половин; прежнее решение агента
-2026-11-25 «fraction + eps-срез — к калибровке» снято подтверждением):
-- размер считается от ЗАКРЫТИЯ бара сигнала t (цена решения, наблюдаема
-  к моменту приказа): percent — round_lots(floor(капитал без позиции ×
-  percent/100 / (close_t × (1 + (slip + комиссия)/10000))), лот);
-  shares — floor(штук) к лотам паспорта, как было;
-- приказ несёт ЯВНЫЙ целочисленный размер `buy(size=N)` — fraction-путь
-  библиотеки не используется (eps-срез бюджета существовал ради него и
-  снят обеими половинами);
-- исполнение — по открытию следующего бара с ценой; нехватка средств
-  (гэп close_t → цена исполнения) отменяет приказ брокером bt
-  (backtesting.py:1006: размер × (цена входа с проскальзыванием +
-  комиссия от сырой цены открытия) > доступная маржа) — та же проверка
-  в векторной половине, сигнал сгорает в обеих (для обоих режимов
-  позиции); библиотека backtesting.py не трогается.
+Размер позиции (редакция 2026-12-14 — решение владельца, веха M9;
+заменила редакцию 2026-12-01 «размер от закрытия бара сигнала»):
+- percent-режим: приказ несёт бюджет — капитал без позиции × percent / 100
+  (умножение вперёд деления: двоичная дробь percent/100 до умножения теряла
+  лот, 29 % давало 280 вместо 290 бумаг); размер вычисляет брокер в момент
+  исполнения по фактическому открытию целевого дня — максимум лотов:
+  round_lots(floor(бюджет / (open × (1 + slip + комиссия)/10000)), лот);
+  fraction-путь библиотеки не используется (он не округляет к лотам);
+- shares-режим: floor(штук) к лотам паспорта, приказ несёт явный размер
+  `buy(size=N)`, как было;
+- каждый приказ пишется в журнал с исходом (брокер, `engine_bt/broker.py`):
+  бюджета нет на один лот или стоимости не хватило — приказ отменён с
+  причиной и числами, сигнал не сгорает молча.
 """
 
 from __future__ import annotations
 
-import math
 from typing import Any
 
 import pandas as pd
 from backtesting import Strategy
 
+from engine_bt.broker import size_for_budget
 from engine_bt.models import TaskRejected
 
 SUPPORTED_INDICATORS = ("sma", "ema", "rsi", "momentum", "channel",
@@ -191,13 +188,14 @@ def compile_strategy(passport: dict[str, Any]) -> type[Strategy]:
                 self.data.index,
             )
             sizing = passport["position"]
-            # доля капитала без позиции; размер считается в next() от
-            # закрытия сигнального бара (конвенция 5, редакция 2026-12-01);
+            # доля капитала без позиции; бюджет приказа считается в next()
+            # от капитала на закрытии сигнального бара, а размер — брокером
+            # на открытии следующего (конвенция 5, редакция 2026-12-14);
             # percent хранится «сырым» — двоичная дробь percent/100
             # до умножения на капитал теряет точность (29 % → 289.99…,
             # двойной floor оставлял 280 вместо 290 бумаг — ревью M2, п.
             # 3.1); порядок фиксирован: (капитал × percent) / 100,
-            # как в векторной половине (engine_vector._entry_quantity)
+            # как в векторной половине (engine_vector._order_size)
             self._pct = (
                 float(sizing["percent"])
                 if sizing["mode"] == "percent" else None
@@ -217,24 +215,39 @@ def compile_strategy(passport: dict[str, Any]) -> type[Strategy]:
                 else None
             )
 
-        def _next_size(self) -> int:
-            """Размер входа от закрытия ТЕКУЩЕГО (сигнального) бара.
+        def _place_entry(self) -> None:
+            """Приказ входа по закрытию текущего (сигнального) бара — через
+            брокера (`BudgetBroker.place_entry`, он же ведёт журнал).
 
-            percent — round_lots(floor(капитал без позиции × percent /
-            (close_t × (1 + slip + комиссия))), лот паспорта); shares —
-            floor к лотам паспорта. Приказ с этим целым размером исполняет
-            брокер на открытии следующего бара; нехватка средств отменяет
-            приказ (проверка брокера bt — синхронна с векторной половиной).
-            """
+            percent — приказ «по бюджету»: бюджет = (капитал × percent) /
+            100, размер вычислит брокер по открытию следующего бара; размер
+            по закрытию уходит в журнал как расчётный. shares — явный
+            целочисленный размер. Исполняет приказы библиотечный брокер на
+            открытии следующего бара; отмена видна в журнале."""
+            broker = self._broker
+            close = float(self.data.Close[-1])
+            cash = float(self.equity)
+            day = self.data.index[-1].date()
             if self._pct is not None:
                 # (капитал × percent) / 100 — умножение вперёд деления:
                 # 100000 × 29 и 2900000/100 точны в двоичном float,
                 # budget = 29000.0 ровно (не 28999.999…, ревью M2 п. 3.1)
-                budget = self.equity * self._pct / 100.0
-                eff = float(self.data.Close[-1]) * (1.0 + self._cost_rate)
-                return max(math.floor(budget / eff) // self._lot
-                           * self._lot, 0)
-            return max((self._shares // self._lot) * self._lot, 0)
+                budget = cash * self._pct / 100.0
+                broker.place_entry(
+                    signal_date=day, ref_close=close, cash=cash,
+                    size=None, budget=budget,
+                    planned=size_for_budget(
+                        budget, close, self._lot, self._cost_rate,
+                    ),
+                )
+                return
+            size = max((self._shares // self._lot) * self._lot, 0)
+            # справочный размер дня решения — число бумаг паспорта, без
+            # округления к лотам
+            broker.place_entry(
+                signal_date=day, ref_close=close, cash=cash,
+                size=size, budget=None, planned=self._shares,
+            )
 
         def next(self) -> None:
             i = len(self.data) - 1
@@ -253,12 +266,13 @@ def compile_strategy(passport: dict[str, Any]) -> type[Strategy]:
                                int(self.position.size))
             if exit_signal:
                 if self.position.size > 0:
+                    # день решения — в журнал: библиотека создаёт приказ
+                    # выхода сама (Trade.close), минуя new_order
+                    self._broker.note_exit(self.data.index[-1].date())
                     self.position.close()
                 return
             if entry_signal and self.position.size == 0:
-                size = self._next_size()
-                if size > 0:
-                    self.buy(size=size)
+                self._place_entry()
 
     return CompiledStrategy
 
