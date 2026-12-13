@@ -24,6 +24,13 @@ bt-семантика издержек (проверена прогоном 0.6.
 обёртка дописывает в журнал неисполненные до конца периода приказы входа
 и закрытие конца периода, затем сортирует записи по дню решения — тот же
 порядок, что в векторной половине.
+
+Прогрев с запасом истории (веха M9, этап 2): блок `warmup` — бары строго
+до периода. Обёртка ставит их впереди свечей периода в один ряд данных
+backtesting.py (индикаторы — `Strategy.init` — считаются по всему ряду),
+стратегия не подаёт приказов до начала периода (`compile_strategy`), а
+кривая капитала и сигналы срезаются по периоду — результат той же формы,
+что у векторной половины: ось — период.
 """
 
 from __future__ import annotations
@@ -42,6 +49,7 @@ from engine_bt.models import (
     TASK_SCHEMA_VERSION,
     BacktestResult,
     BacktestTask,
+    CandleData,
     OrderRecord,
     TaskRejected,
     Trade,
@@ -50,7 +58,11 @@ from engine_bt.models import (
 
 
 def _candles_frame(task: BacktestTask) -> pd.DataFrame:
-    data = task.candles
+    return _block_frame(task.candles)
+
+
+def _block_frame(data: CandleData) -> pd.DataFrame:
+    """Блок свечей (период или прогрев) → DataFrame в колонках bt."""
     index = pd.DatetimeIndex(pd.to_datetime(data.dates))
     return pd.DataFrame(
         {
@@ -114,7 +126,13 @@ def run_task(task_payload: dict) -> dict:
         if (task.calendar[0] < date.fromisoformat(period["from"])
                 or task.calendar[-1] > date.fromisoformat(period["to"])):
             raise TaskRejected("календарь выходит за период паспорта")
-    frame = _candles_frame(task)
+    period_frame = _candles_frame(task)
+    trade_from = pd.Timestamp(passport["period"]["from"])
+    # ряд данных — прогрев + период: индикаторы видят историю до периода
+    frame = (
+        pd.concat([_block_frame(task.warmup), period_frame])
+        if task.warmup is not None else period_frame
+    )
 
     strategy_class = compile_strategy(passport)
     commission_bp = passport["costs"]["commission_bp"]
@@ -148,11 +166,13 @@ def run_task(task_payload: dict) -> dict:
     )
     stats = bt.run()
     strategy = stats["_strategy"]
-    collector: pd.DataFrame = strategy.collector.full_series()
     broker = strategy._broker
 
+    # кривая и сигналы — только период: бары прогрева уходят из результата
     equity = stats["_equity_curve"]["Equity"]
-    last_close = float(frame["Close"].iloc[-1])
+    equity = equity[equity.index >= trade_from]
+    collector: pd.DataFrame = strategy.collector.full_series().loc[equity.index]
+    last_close = float(period_frame["Close"].iloc[-1])
 
     trades = [
         Trade(
@@ -259,8 +279,9 @@ def run_task(task_payload: dict) -> dict:
             bar_signals.append(signal)
 
     positions = [point["position"] for point in bar_signals]
-    first_open = float(frame["Open"].iloc[0])
-    last_close = float(frame["Close"].iloc[-1])
+    # «купить и держать» — по свечам периода (вход в первый день периода)
+    first_open = float(period_frame["Open"].iloc[0])
+    last_close = float(period_frame["Close"].iloc[-1])
     buyhold = bh_return(capital, first_open, last_close, lot, spread, commission)
     metrics = compute_all(
         equity_curve=[(date.fromisoformat(point["date"]), point["equity"])

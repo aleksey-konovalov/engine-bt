@@ -129,10 +129,21 @@ class CandleData(BaseModel):
         return self
 
 
+class WarmupCandleData(CandleData):
+    """Бары прогрева строго до периода (веха M9 монорепо, этап 2): та же
+    форма и те же проверки, что у свечей; от одного бара. На этих барах
+    считаются индикаторы, приказы не подаются — сделки и кривая капитала
+    только внутри периода. Поле задачи аддитивное: задача без `warmup`
+    считается как прежде (прогрев внутри периода)."""
+
+    dates: list[str] = Field(min_length=1)
+
+
 class BacktestTask(BaseModel):
     """Задача бэктеста: паспорт (сырой dict — валидация по JSON Schema)
     + владелец прогона + свечи. Свечи внутри задачи — v1 (InMemory);
-    REST к сервису данных — после M1, за тем же входом."""
+    REST к сервису данных — после M1, за тем же входом. `warmup` —
+    необязательные бары прогрева до периода."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -142,6 +153,7 @@ class BacktestTask(BaseModel):
     data_slice_version: str = ""
     candles: CandleData
     calendar: list[date] | None = None
+    warmup: WarmupCandleData | None = None
 
     @field_validator("calendar", mode="before")
     @classmethod
@@ -164,6 +176,31 @@ class BacktestTask(BaseModel):
             raise TaskRejected("даты календаря должны строго возрастать")
         if not set(map(date.fromisoformat, self.candles.dates)).issubset(self.calendar):
             raise TaskRejected("календарь не покрывает все даты свечей")
+        return self
+
+    @model_validator(mode="after")
+    def _check_warmup(self) -> BacktestTask:
+        """Прогрев — строго раньше начала периода и первой свечи периода;
+        признак инструмента (объём есть у всех баров или нет ни у одного)
+        один у обоих блоков."""
+        if self.warmup is None:
+            return self
+        boundary = min(
+            date.fromisoformat(self.candles.dates[0]),
+            date.fromisoformat(self.passport["period"]["from"]),
+        )
+        if date.fromisoformat(self.warmup.dates[-1]) >= boundary:
+            raise TaskRejected(
+                "блок warmup: даты прогрева должны быть строго раньше начала "
+                "периода и первой свечи периода"
+            )
+        warmup_missing = [v is None or math.isnan(v) for v in self.warmup.volume]
+        candles_missing = [v is None or math.isnan(v) for v in self.candles.volume]
+        if all(warmup_missing) != all(candles_missing):
+            raise TaskRejected(
+                "объём в блоке warmup расходится со свечами периода: "
+                "отсутствует только в одном из блоков"
+            )
         return self
 
 
@@ -294,6 +331,7 @@ __all__ = [
     "OrderRecord",
     "TaskRejected",
     "Trade",
+    "WarmupCandleData",
     "load_pinned_schema",
     "validate_passport",
 ]
