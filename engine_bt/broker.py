@@ -30,7 +30,22 @@
   в тот же бар — по уровню, а при открытии ниже уровня (гэп) — по
   открытию. Библиотечный стоп-приказ (`Trade.sl`) не подходит: ему нужен
   уровень при подаче, а здесь уровень — процент от цены входа, которая
-  известна только на открытии.
+  известен только на открытии;
+- дивиденды (веха M9 монорепы, этап 8 — решение владельца): в ex-день
+  сделка, открытая раньше этого бара, получает нетто-дивиденд в остаток
+  (`_accrue_dividend` — до приказов открытия: продажа на открытии ex-дня
+  право сохраняет); на открытии следующего бара остаток докупает целые лоты
+  (`_reinvest`) — сделка увеличивается на месте, цена входа становится
+  средневзвешенной, от неё считает стоп. Капитал библиотеки 0.6.6 —
+  «cash + нереализованная прибыль»: цена входа из cash не списывается,
+  выход приносит `trade.pl − комиссия`. Докупленные бумаги входят в эту
+  модель только прибылью над средневзвешенной ценой, поэтому капитал по
+  конвенции (остаток + стоимость докупленных бумаг по цене входа)
+  библиотеке не виден: выход сливает в капитал библиотеки ту же величину
+  `dividend_delta`, а обёртка правит кривую капитала по барам на
+  `dividend_delta_by_bar` и дополняет PnL сделки нетто-дивидендами сделки
+  целиком — стоимость докупки уже вычтена библиотекой (средневзвешенная
+  цена и пересчитанная на закрытии комиссия входа).
 
 Сведения дня решения хранятся на самом приказе (`Order.intent`), а не
 в словаре по id: id освобождённого объекта интерпретатор переиспользует.
@@ -71,6 +86,15 @@ def size_for_budget(budget: float, price: float, lot: int,
     return max(math.floor(budget / (price * (1.0 + cost_rate))) // lot * lot, 0)
 
 
+@dataclass(frozen=True)
+class DividendPlan:
+    """Дивиденды задачи для брокера: ex-день (номер бара ряда данных) →
+    сумма на акцию до налога; ставка налога — доля."""
+
+    amounts: dict[int, float]
+    tax_rate: float
+
+
 class BudgetOrder(Order):
     """Рыночный приказ входа «купить по бюджету»: размер становится известен
     только на открытии целевого дня — его назначает брокер перед
@@ -96,13 +120,31 @@ class BudgetBroker(_Broker):
     Строится `BudgetBacktest`; стратегия подаёт вход через `place_entry`."""
 
     def __init__(self, *, sizing: OrderSizing,
-                 stop_percent: float | None = None, **kwargs) -> None:
+                 stop_percent: float | None = None,
+                 dividends: DividendPlan | None = None, **kwargs) -> None:
         super().__init__(**kwargs)
         self._lot = sizing.lot
         self._cost_rate = sizing.cost_rate
         self._stop_percent = stop_percent
         """Процент стопа от цены входа (правило `stop(p)` паспорта); None —
         стопа в паспорте нет."""
+        self._dividends = dividends
+        """План дивидендов задачи; None — дивиденды отключены."""
+        self.dividend_accruals: list[dict] = []
+        """Закрытые записи начислений — форма DividendAccrual контракта."""
+        self.dividend_deals: list[dict] = []
+        """Сделки с дивидендами: бар входа, нетто, реинвест, признак стопа в
+        ex-день — обёртка дополняет ими библиотечную таблицу сделок."""
+        self.dividend_total_net = 0.0
+        self.dividend_total_reinvested = 0
+        self.dividend_delta_by_bar: dict[int, float] = {}
+        """Поправка кривой капитала библиотеки по барам (`dividend_delta`)."""
+        self._div_pending: list[dict] = []
+        """Начисления ex-дней, ждущие реинвеста на открытии следующего бара."""
+        self._div_pool = 0.0
+        self._div_bought = 0.0
+        self._deal_net = 0.0
+        self._deal_reinvested = 0
         self.journal: list[dict] = []
         self.stop_touch_bar: int | None = None
         """Номер бара последнего срабатывания стопа по касанию; None — не
@@ -162,11 +204,133 @@ class BudgetBroker(_Broker):
 
     def _process_orders(self) -> None:
         open_price = float(self._data._current_value("Open"))
+        self._accrue_dividend()
         self._resolve_budget_orders(open_price)
         queued = list(self.orders)
         super()._process_orders()
         self._log_outcomes(queued, open_price)
+        self._reinvest(open_price)
         self._process_stop_touch(open_price)
+        # кривая капитала библиотеки не знает остатка — обёртка правит точки
+        self.dividend_delta_by_bar[self._i] = self.dividend_delta
+
+    @property
+    def dividend_delta(self) -> float:
+        """Разница между капиталом конвенции (капитал без позиции + остаток
+        + позиция × цена) и библиотечным капиталом: остаток плюс стоимость
+        докупленных на дивиденды бумаг по цене входа."""
+        return self._div_pool + self._div_bought
+
+    def _accrue_dividend(self) -> None:
+        """ex-день (веха M9 монорепы, этап 8): до исполнения приказов
+        открытия сделка, открытая раньше этого бара, получает
+        `сумма × размер × (1 − ставка налога)` в остаток."""
+        if self._dividends is None:
+            return
+        amount = self._dividends.amounts.get(self._i)
+        if amount is None or not self.trades:
+            return
+        quantity = int(self.trades[0].size)
+        gross = amount * quantity
+        net = gross * (1.0 - self._dividends.tax_rate)
+        self._div_pool += net
+        self._deal_net += net
+        self._div_pending.append({
+            "bar": self._i, "date": self._today(), "amount": amount,
+            "quantity": quantity, "gross": gross, "net": net,
+        })
+
+    def _reinvest(self, open_price: float) -> None:
+        """Открытие бара после ex-дня: остаток докупает максимум целых лотов
+        той же бумаги по стоимости единицы приказа входа (цена с
+        проскальзыванием + комиссия); позиции после приказов дня нет —
+        остаток уже слит в капитал. Сделка увеличивается на месте: размер и
+        средневзвешенная цена входа, от которой считает стоп. Накопленные
+        начисления закрываются одной покупкой (размер и стоимость — в записи
+        последней отсечки, у прочих нули); на лот не хватило — записи
+        закрываются с нулевым реинвестом, остаток копится."""
+        if self._dividends is None or not self._div_pending:
+            return
+        if self._div_pending[0]["bar"] >= self._i:
+            return
+        if not self.trades:
+            return
+        trade = self.trades[0]
+        fill = self._adjusted_price(trade.size, open_price)
+        unit = fill * (1.0 + self._commission_relative)
+        extra = max(int(self._div_pool // unit) // self._lot * self._lot, 0)
+        # страховка от шума float на границе лота: остаток не становится
+        # отрицательным
+        while extra > 0 and extra * unit > self._div_pool:
+            extra -= self._lot
+        if extra:
+            total = trade.size + extra
+            self._div_pool -= extra * unit
+            self._trades_cache_clear()
+            trade._replace(
+                size=total,
+                entry_price=(trade.entry_price * trade.size + fill * extra) / total,
+            )
+            self._div_bought += fill * extra
+            self._deal_reinvested += extra
+        self._close_pending(today=self._today(), quantity=extra,
+                            cost=extra * unit)
+
+    def _close_pending(self, *, today, quantity: int, cost: float) -> None:
+        last = len(self._div_pending) - 1
+        for index, accrual in enumerate(self._div_pending):
+            self.dividend_accruals.append({
+                "date": accrual["date"].isoformat(), "amount": accrual["amount"],
+                "quantity": accrual["quantity"], "gross": accrual["gross"],
+                "net": accrual["net"], "reinvest_date": today.isoformat(),
+                "reinvest_quantity": quantity if index == last else 0,
+                "reinvest_cost": cost if index == last else 0.0,
+                "residual": self._div_pool,
+            })
+        self._div_pending.clear()
+
+    def _release_dividends(self, trade: Trade) -> None:
+        """Сделка закрывается целиком: ожидающие начисления остаются в
+        остатке как есть, остаток уходит в капитал библиотеки, запись
+        сделки с дивидендами — для таблицы сделок обёртки."""
+        if self._dividends is None:
+            return
+        self._settle_pending()
+        self._cash += self.dividend_delta
+        self.dividend_total_net += self._deal_net
+        self.dividend_total_reinvested += self._deal_reinvested
+        self.dividend_deals.append({
+            "entry_bar": trade.entry_bar, "exit_bar": self._i,
+            "net": self._deal_net, "reinvested": self._deal_reinvested,
+            "exit_on_ex_date": False,
+        })
+        self._div_pool = 0.0
+        self._div_bought = 0.0
+        self._deal_net = 0.0
+        self._deal_reinvested = 0
+
+    def settle_open_dividends(self) -> tuple[float, int]:
+        """После прогона: позиция, открытая на последнем баре, закрывается
+        обёрткой по правилу конца периода — минуя брокера. Начисления ex-дня
+        последнего бара (бара для реинвеста не было) закрываются как есть.
+        Возвращает нетто-дивиденды и размер реинвеста этой сделки."""
+        if self._dividends is None:
+            return 0.0, 0
+        self._settle_pending()
+        return self._deal_net, self._deal_reinvested
+
+    def _settle_pending(self) -> None:
+        """Начисления, не дождавшиеся реинвеста, — в закрытые записи как
+        есть: реинвеста не было, остаток после начисления — его нетто."""
+        for accrual in self._div_pending:
+            self.dividend_accruals.append({
+                "date": accrual["date"].isoformat(), "amount": accrual["amount"],
+                "quantity": accrual["quantity"], "gross": accrual["gross"],
+                "net": accrual["net"], "reinvest_date": None,
+                "reinvest_quantity": 0, "reinvest_cost": 0.0,
+                "residual": accrual["net"],
+            })
+        self._div_pending.clear()
 
     def _reduce_trade(self, trade: Trade, price: float, size: float,
                       time_index: int) -> None:
@@ -176,7 +340,11 @@ class BudgetBroker(_Broker):
         закрывает по сырой цене; здесь цена выхода проходит через ту же
         библиотечную функцию — продажа дешевле на спред, комиссия выхода —
         от суммы исполнения (`_close_trade` считает её от переданной цены).
-        Зеркально векторной половине (engine_vector._close_position)."""
+        Зеркально векторной половине (engine_vector._close_position).
+        Полное закрытие сливает дивидендный остаток в капитал (веха M9
+        монорепы, этап 8)."""
+        if trade.size + size == 0:
+            self._release_dividends(trade)
         super()._reduce_trade(
             trade, self._adjusted_price(size, price), size, time_index,
         )
@@ -201,6 +369,15 @@ class BudgetBroker(_Broker):
             raw = min(level, open_price)
             quantity = int(trade.size)
             self._reduce_trade(trade, raw, -trade.size, self._i)
+            on_ex_date = (
+                self._dividends is not None and self.dividend_deals
+                and self._i in self._dividends.amounts
+            )
+            if on_ex_date:
+                # стоп в день отсечки — признак возможного ложного
+                # срабатывания (SP-3): сырой гэп отсечки триггерит стоп
+                # держателя, который дивиденд получил
+                self.dividend_deals[-1]["exit_on_ex_date"] = True
             self.stop_touch_bar = self._i
             today = self._today().isoformat()
             self.journal.append({
@@ -208,6 +385,7 @@ class BudgetBroker(_Broker):
                 "signal_date": today, "status": "executed",
                 "reason": "stop_touch", "quantity": quantity,
                 "price": float(trade.exit_price),
+                "exit_on_ex_date": on_ex_date,
                 "ref_close": None, "open_price": None, "cost": None,
                 "budget": None, "cash": None, "planned_quantity": None,
             })
@@ -323,11 +501,12 @@ class BudgetBacktest(Backtest):
     проверяет касание внутри бара."""
 
     def __init__(self, *args, sizing: OrderSizing,
-                 stop_percent: float | None = None, **kwargs) -> None:
+                 stop_percent: float | None = None,
+                 dividends: DividendPlan | None = None, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self._broker = partial(
             BudgetBroker, **self._broker.keywords, sizing=sizing,
-            stop_percent=stop_percent,
+            stop_percent=stop_percent, dividends=dividends,
         )
 
 
@@ -335,6 +514,7 @@ __all__ = [
     "BudgetBacktest",
     "BudgetBroker",
     "BudgetOrder",
+    "DividendPlan",
     "OrderSizing",
     "size_for_budget",
 ]

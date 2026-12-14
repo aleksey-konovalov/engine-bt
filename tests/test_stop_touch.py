@@ -95,6 +95,7 @@ def test_stop_touch_exactly_at_level_fires_same_day():
         "kind": "exit", "side": "sell", "signal_date": day,
         "exec_date": day, "status": "executed", "quantity": 10,
         "price": pytest.approx(95.0), "reason": "stop_touch",
+        "exit_on_ex_date": False,
         "planned_quantity": None, "ref_close": None, "open_price": None,
         "budget": None, "cost": None, "cash": None,
     }

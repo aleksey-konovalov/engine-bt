@@ -103,6 +103,7 @@ def test_last_day_entry_is_expired():
         "status": "expired", "quantity": 0, "price": None, "reason": None,
         "planned_quantity": 952, "ref_close": 105.0, "open_price": None,
         "budget": 100_000.0, "cost": None, "cash": 100_000.0,
+        "exit_on_ex_date": False,
     }]
 
 

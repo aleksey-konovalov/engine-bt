@@ -39,6 +39,19 @@ backtesting.py (индикаторы — `Strategy.init` — считаются 
 стратегия не подаёт приказов до начала периода (`compile_strategy`), а
 кривая капитала и сигналы срезаются по периоду — результат той же формы,
 что у векторной половины: ось — период.
+
+Дивиденды (веха M9 монорепы, этап 8): блок `dividends` задачи — события
+ex-дней с суммами до налога — назначается на бары ряда «прогрев + период»
+и уходит брокеру (`DividendPlan`): начисление до приказов открытия ex-дня,
+реинвест на открытии следующего бара (engine_bt/broker.py). Правила
+стратегии читают дивиденд-скорректированный ряд (engine_bt/dividends.py),
+исполнение и кривая капитала — сырые цены. Капитал библиотеки не видит
+дивидендного остатка и стоимости докупленных бумаг — обёртка правит каждую
+точку кривой на `dividend_delta_by_bar`, PnL сделки дополняет
+нетто-дивидендами сделки. Начисления позиции, открытой на последнем баре,
+не имеют бара для реинвеста — уходят в результат как есть. «Купить и
+держать» считает те же начисления и реинвест (metrics_bt). Без блока
+(паспорт `dividends: off`) результат несёт обязательную пометку.
 """
 
 from __future__ import annotations
@@ -51,13 +64,21 @@ from pydantic import ValidationError
 
 from engine_bt.broker import BudgetBacktest, OrderSizing
 from engine_bt.compiler_bt import compile_strategy
+from engine_bt.dividends import adjusted_frame, dividend_plan
 from engine_bt.metrics_bt import buyhold_return as bh_return
+from engine_bt.metrics_bt import buyhold_with_dividends as bh_with_dividends
 from engine_bt.metrics_bt import compute_all
 from engine_bt.models import (
+    DIVIDENDS_NOTE_OFF,
+    DIVIDENDS_NOTE_ON,
     TASK_SCHEMA_VERSION,
     BacktestResult,
     BacktestTask,
     CandleData,
+    DividendAccrual,
+    DividendCoverage,
+    DividendEvent,
+    DividendInfo,
     OrderRecord,
     TaskRejected,
     Trade,
@@ -142,7 +163,10 @@ def run_task(task_payload: dict) -> dict:
         if task.warmup is not None else period_frame
     )
 
-    strategy_class = compile_strategy(passport)
+    # дивиденды (веха M9 монорепы, этап 8): ex-дни → бары ряда; None —
+    # в паспорте dividends: off. Правила видят скорректированный ряд
+    plan = dividend_plan(task, frame.index)
+    strategy_class = compile_strategy(passport, adjusted_frame(frame, plan))
     commission_bp = passport["costs"]["commission_bp"]
     spread_bp = passport["costs"]["slippage_bp"]
     commission = commission_bp / 10_000.0
@@ -179,29 +203,49 @@ def run_task(task_payload: dict) -> dict:
         # стоп по касанию проверяет брокер — уровень считается от
         # фактической цены входа (веха M9, этап 5)
         stop_percent=stop_percent,
+        # начисление и реинвест дивидендов — в брокере (этап 8)
+        dividends=plan,
     )
     stats = bt.run()
     strategy = stats["_strategy"]
     broker = strategy._broker
+    # начисления позиции, открытой на последнем баре, не имеют бара для
+    # реинвеста — закрываются как есть; счётчики сделки — в итоги прогона
+    open_net, open_reinvested = broker.settle_open_dividends()
+    deals = {deal["exit_bar"]: deal for deal in broker.dividend_deals}
 
     # кривая и сигналы — только период: бары прогрева уходят из результата
     equity = stats["_equity_curve"]["Equity"]
     equity = equity[equity.index >= trade_from]
+    if plan is not None:
+        # капитал по конвенции = капитал библиотеки + дивидендный остаток +
+        # стоимость докупленных бумаг (broker.dividend_delta)
+        correction = pd.Series(
+            [broker.dividend_delta_by_bar.get(bar, 0.0) for bar in range(len(frame))],
+            index=frame.index,
+        )
+        equity = equity + correction.loc[equity.index]
     collector: pd.DataFrame = strategy.collector.full_series().loc[equity.index]
     last_close = float(period_frame["Close"].iloc[-1])
 
-    trades = [
-        Trade(
+    trades = []
+    for row in stats["_trades"].itertuples():
+        deal = deals.get(int(row.ExitBar))
+        # библиотечный PnL уже несёт базу докупленных бумаг (средневзвешенная
+        # цена, пересчитанная комиссия входа) — нетто-дивиденды сделки сверху
+        net = deal["net"] if deal else 0.0
+        trades.append(Trade(
             entry_date=row.EntryTime.date().isoformat(),
             entry_price=float(row.EntryPrice),
             exit_date=row.ExitTime.date().isoformat(),
             exit_price=float(row.ExitPrice),
             quantity=int(abs(row.Size)),
             commission=float(row.Commission),
-            pnl=float(row.PnL),
-        )
-        for row in stats["_trades"].itertuples()
-    ]
+            pnl=float(row.PnL) + net,
+            dividends=net,
+            reinvested=deal["reinvested"] if deal else 0,
+            exit_on_ex_date=deal["exit_on_ex_date"] if deal else False,
+        ))
 
     exit_fee = 0.0
     exit_mark_loss = 0.0
@@ -222,6 +266,9 @@ def run_task(task_payload: dict) -> dict:
         pnl = (
             (exit_price - float(trade.entry_price)) * float(trade.size)
             - fee_out - fee_in
+            # цена входа здесь средневзвешенная (с реинвестом): база
+            # докупленных бумаг уже вычтена — нетто-дивиденды сделки сверху
+            + open_net
         )
         trades.append(Trade(
             entry_date=trade.entry_time.date().isoformat(),
@@ -231,6 +278,8 @@ def run_task(task_payload: dict) -> dict:
             quantity=quantity,
             commission=fee_in + fee_out,
             pnl=pnl,
+            dividends=open_net,
+            reinvested=open_reinvested,
         ))
         exit_fee = fee_out
         # последняя точка кривой библиотеки — отметка по сырой цене закрытия;
@@ -302,10 +351,20 @@ def run_task(task_payload: dict) -> dict:
             bar_signals.append(signal)
 
     positions = [point["position"] for point in bar_signals]
-    # «купить и держать» — по свечам периода (вход в первый день периода)
+    # «купить и держать» — по свечам периода (вход в первый день периода);
+    # с дивидендами — те же начисление и реинвест, что у стратегии
     first_open = float(period_frame["Open"].iloc[0])
     last_close = float(period_frame["Close"].iloc[-1])
-    buyhold = bh_return(capital, first_open, last_close, lot, spread, commission)
+    if plan is None:
+        buyhold = bh_return(capital, first_open, last_close, lot, spread, commission)
+    else:
+        buyhold = bh_with_dividends(
+            capital, period_frame["Open"].tolist(), period_frame["Close"].tolist(),
+            [ts.date() for ts in period_frame.index], lot, spread, commission,
+            {frame.index[bar].date(): amount for bar, amount in plan.amounts.items()
+             if frame.index[bar] >= trade_from},
+            plan.tax_rate,
+        )
     metrics = compute_all(
         equity_curve=[(date.fromisoformat(point["date"]), point["equity"])
                       for point in equity_curve],
@@ -316,6 +375,34 @@ def run_task(task_payload: dict) -> dict:
         key_rate={point.date: point.annual_rate_pct for point in task.key_rate},
     )
 
+    dividend_info = None
+    if plan is not None:
+        block = task.dividends
+        period_days = set(period_frame.index.date)
+        covered_from = (
+            block.covered_from.isoformat() if block.covered_from is not None else None
+        )
+        covered_to = (
+            block.covered_to.isoformat() if block.covered_to is not None else None
+        )
+        dividend_info = DividendInfo(
+            tax_rate=plan.tax_rate,
+            # события периода (прогрев на начисления не влияет)
+            events=[
+                DividendEvent(date=event.date, amount=event.amount,
+                              record_date=event.record_date)
+                for event in block.events if event.date in period_days
+            ],
+            accruals=[DividendAccrual(**row) for row in broker.dividend_accruals],
+            dividends_net=broker.dividend_total_net + open_net,
+            reinvested=broker.dividend_total_reinvested + open_reinvested,
+            coverage=DividendCoverage(
+                snapshot_sha256=block.snapshot_sha256,
+                covered_from=covered_from, covered_to=covered_to,
+                notes=list(block.notes),
+            ),
+        )
+
     result = BacktestResult(
         user_id=task.user_id,
         data_slice_version=task.data_slice_version,
@@ -324,8 +411,13 @@ def run_task(task_payload: dict) -> dict:
         bar_signals=bar_signals,
         orders=orders,
         metrics=metrics,
+        dividends_included=plan is not None,
+        dividends_note=DIVIDENDS_NOTE_ON if plan is not None else DIVIDENDS_NOTE_OFF,
+        dividends=dividend_info,
     )
-    return result.model_dump()
+    # режим json: даты событий дивидендов — строками ISO (раннер пишет
+    # результат в stdout как JSON)
+    return result.model_dump(mode="json")
 
 
 __all__ = ["TaskRejected", "run_task"]

@@ -65,6 +65,8 @@ def test_none_becomes_nan_in_bt_frame():
         "candles": _candles(volume=[None] * 5),
         "key_rate": [{"date": "2024-01-0" + str(i), "annual_rate_pct": 16.0}
                      for i in range(1, 6)],
+        # блок дивидендов обязателен при cash-паспорте (умолчание DSL)
+        "dividends": {"tax_rate": 0.13, "events": []},
     })
     frame = _candles_frame(task)
     assert frame["Volume"].isna().all()

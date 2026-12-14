@@ -80,6 +80,9 @@ def _task(row: pd.DataFrame, entry: dict, exit_: dict | None = None) -> dict:
             {"date": day, "annual_rate_pct": 16.0}
             for day in row.index.strftime("%Y-%m-%d").tolist()
         ],
+        # блок дивидендов обязателен при режиме cash паспорта (умолчание
+        # DSL, веха M9 монорепы, этап 8); тесты прочей механики — без событий
+        "dividends": {"tax_rate": 0.13, "events": []},
     }
 
 

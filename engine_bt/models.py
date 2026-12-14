@@ -149,6 +149,48 @@ class KeyRateDay(BaseModel):
     annual_rate_pct: float
 
 
+class DividendEvent(BaseModel):
+    """Событие отсечки: ex-день (день со свечой ряда) и сумма на акцию до
+    налога, рубли; дата реестра — справочно (веха M9 монорепы, этап 8)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    date: date
+    amount: float = Field(gt=0)
+    record_date: date | None = None
+
+
+class DividendBlock(BaseModel):
+    """Блок дивидендов задачи (веха M9 монорепы, этап 8, решение Р4):
+    режим `cash`, ставка налога (доля), события и покрытие набора.
+    Задача обязана нести блок ровно тогда, когда паспорт в режиме `cash`:
+    без набора отсечек дивиденды не теряются молча — задача отвергается."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["cash"] = "cash"
+    tax_rate: float = Field(ge=0, lt=1)
+    events: list[DividendEvent] = Field(default_factory=list)
+    snapshot_sha256: str = ""
+    covered_from: date | None = None
+    covered_to: date | None = None
+    notes: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _ordered(self) -> DividendBlock:
+        days = [event.date for event in self.events]
+        if days != sorted(set(days)):
+            raise TaskRejected(
+                "блок dividends: даты событий должны строго возрастать без повторов"
+            )
+        for event in self.events:
+            if not math.isfinite(event.amount) or event.amount <= 0:
+                raise TaskRejected(
+                    f"блок dividends: некорректная сумма на {event.date.isoformat()}"
+                )
+        return self
+
+
 class BacktestTask(BaseModel):
     """Задача бэктеста: паспорт (сырой dict — валидация по JSON Schema)
     + владелец прогона + свечи. Свечи внутри задачи — v1 (InMemory);
@@ -156,7 +198,8 @@ class BacktestTask(BaseModel):
     необязательные бары прогрева до периода. `key_rate` — ряд ключевой
     ставки ЦБ по торговым дням оси исполнения: блок ОБЯЗАТЕЛЬНЫЙ,
     Sharpe без безрисковой ставки не считается (молчаливый rf=0 —
-    дефект, который веха M9 этап 6 чинит)."""
+    дефект, который веха M9 этап 6 чинит). `dividends` — события отсечек
+    с суммами до налога; обязателен при режиме `cash` паспорта."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -168,6 +211,7 @@ class BacktestTask(BaseModel):
     calendar: list[date] | None = None
     warmup: WarmupCandleData | None = None
     key_rate: list[KeyRateDay]
+    dividends: DividendBlock | None = None
 
     @field_validator("calendar", mode="before")
     @classmethod
@@ -214,6 +258,37 @@ class BacktestTask(BaseModel):
             raise TaskRejected(
                 "объём в блоке warmup расходится со свечами периода: "
                 "отсутствует только в одном из блоков"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _check_dividends(self) -> BacktestTask:
+        """Дивиденды: блок есть ровно при режиме `cash` паспорта (он по
+        умолчанию); каждое событие — на день свечи ряда (прогрев + период):
+        иначе ряд и набор рассинхронизированы — отказ до расчёта."""
+        actions = self.passport.get("corporate_actions") or {}
+        mode = actions.get("dividends", "cash")
+        if mode not in ("cash", "off"):
+            return self  # значение вне DSL отвергнет валидация паспорта
+        if (mode == "cash") != (self.dividends is not None):
+            if mode == "cash":
+                raise TaskRejected(
+                    "в задаче нет блока дивидендов (dividends): в паспорте включён "
+                    "режим cash, а без набора отсечек дивиденды потеряются молча"
+                )
+            raise TaskRejected(
+                "паспорт без дивидендов (dividends: off), а конверт несёт блок dividends"
+            )
+        if self.dividends is None:
+            return self
+        days = {date.fromisoformat(day) for day in self.candles.dates}
+        if self.warmup is not None:
+            days.update(date.fromisoformat(day) for day in self.warmup.dates)
+        stray = sorted(event.date for event in self.dividends.events if event.date not in days)
+        if stray:
+            raise TaskRejected(
+                "блок dividends несёт отсечку на день без свечи ряда: "
+                + ", ".join(day.isoformat() for day in stray[:3])
             )
         return self
 
@@ -268,6 +343,50 @@ class Trade(BaseModel):
     quantity: int = Field(ge=0)
     commission: float = Field(ge=0)
     pnl: float
+    dividends: float = Field(default=0.0, ge=0)
+    """Нетто-дивиденды сделки за время позиции (веха M9 монорепы, этап 8)."""
+    reinvested: int = Field(default=0, ge=0)
+    """Бумаг, докупленных на дивиденды; quantity — размер на выходе."""
+    exit_on_ex_date: bool = False
+    """Выход пришёлся на день отсечки — признак возможного ложного стопа."""
+
+
+class DividendCoverage(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    snapshot_sha256: str
+    covered_from: str | None = None
+    covered_to: str | None = None
+    notes: list[str] = Field(default_factory=list)
+
+
+class DividendAccrual(BaseModel):
+    """Начисление по отсечке: та же форма, что в contracts.backtest_result
+    монорепы; сверяет gate."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    date: str
+    amount: float = Field(gt=0)
+    quantity: int = Field(ge=0)
+    gross: float = Field(ge=0)
+    net: float = Field(ge=0)
+    reinvest_date: str | None = None
+    reinvest_quantity: int = Field(default=0, ge=0)
+    reinvest_cost: float = Field(default=0.0, ge=0)
+    residual: float = Field(ge=0)
+
+
+class DividendInfo(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["cash"] = "cash"
+    tax_rate: float = Field(ge=0, lt=1)
+    events: list[DividendEvent] = Field(default_factory=list)
+    accruals: list[DividendAccrual] = Field(default_factory=list)
+    dividends_net: float = 0.0
+    reinvested: int = Field(default=0, ge=0)
+    coverage: DividendCoverage | None = None
 
 
 class EquityPoint(BaseModel):
@@ -308,12 +427,28 @@ class OrderRecord(BaseModel):
     ) = None
     """stop_touch — выход по стопу от касания уровня внутри дня (веха M9,
     этап 5): исполнен в день касания, сигнал и исполнение — одна дата."""
+    exit_on_ex_date: bool = False
+    """Выход по стопу пришёлся на день дивидендной отсечки (веха M9
+    монорепы, этап 8): сырой гэп мог ложно сработать стопом. У приказов
+    правила стратегии, конца периода и у всех входов False."""
     planned_quantity: int | None = Field(default=None, ge=0)
     ref_close: float | None = None
     open_price: float | None = None
     budget: float | None = Field(default=None, ge=0)
     cost: float | None = Field(default=None, ge=0)
     cash: float | None = Field(default=None, ge=0)
+
+    @model_validator(mode="after")
+    def _consistent(self) -> OrderRecord:
+        if self.exit_on_ex_date and not (
+            self.kind == "exit" and self.status == "executed"
+            and self.reason == "stop_touch"
+        ):
+            raise ValueError(
+                "признак «стоп в день отсечки» — только у исполненного "
+                "выхода по стопу"
+            )
+        return self
 
 
 class Metrics(BaseModel):
@@ -351,6 +486,20 @@ class CrosscheckStatus(BaseModel):
     tolerances: GateTolerances = GateTolerances()
 
 
+DIVIDENDS_NOTE_OFF = (
+    "Дивиденды не учтены: в паспорте стратегии задано dividends: off. "
+    "На акциях с крупными отсечками результат занижен на дивидендную "
+    "доходность периода."
+)
+DIVIDENDS_NOTE_ON = (
+    "Дивиденды учтены: в ex-день держатель позиции получает дивиденд за "
+    "вычетом налога, остаток реинвестируется целыми лотами (набор "
+    "Т-Инвестиций; строка покрытия — в блоке дивидендов отчёта)."
+)
+"""Пометки результата — те же строки, что в contracts.backtest_result
+монорепы: отчёт показывает текст bt-половины без преобразований."""
+
+
 class BacktestResult(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -358,11 +507,11 @@ class BacktestResult(BaseModel):
     user_id: str = Field(min_length=1)
     run_schema_version: str = RUN_SCHEMA_VERSION
     engine: Literal["vector", "engine-bt"] = "engine-bt"
-    dividends_included: Literal[False] = False
-    dividends_note: str = (
-        "Метрики без дивидендов: дивиденды удалены из ISS, корректный учёт "
-        "не обеспечен (architecture раздел 5)."
-    )
+    dividends_included: bool = False
+    """Учтены ли дивиденды (режим `cash` паспорта — веха M9 монорепы,
+    этап 8; `off` — False)."""
+    dividends_note: str = DIVIDENDS_NOTE_OFF
+    dividends: DividendInfo | None = None
     data_slice_version: str = ""
     trades: list[Trade] = Field(default_factory=list)
     equity_curve: list[EquityPoint] = Field(default_factory=list)
@@ -371,8 +520,16 @@ class BacktestResult(BaseModel):
     metrics: Metrics
     crosscheck: CrosscheckStatus = CrosscheckStatus()
 
+    @model_validator(mode="after")
+    def _dividends_consistent(self) -> BacktestResult:
+        if self.dividends_included != (self.dividends is not None):
+            raise ValueError("пометка дивидендов и блок dividends расходятся")
+        return self
+
 
 __all__ = [
+    "DIVIDENDS_NOTE_OFF",
+    "DIVIDENDS_NOTE_ON",
     "DSL_SCHEMA_VERSION",
     "RESULT_SCHEMA_VERSION",
     "TASK_SCHEMA_VERSION",
@@ -381,6 +538,11 @@ __all__ = [
     "BarSignal",
     "CandleData",
     "CrosscheckStatus",
+    "DividendAccrual",
+    "DividendBlock",
+    "DividendCoverage",
+    "DividendEvent",
+    "DividendInfo",
     "EquityPoint",
     "GateTolerances",
     "Metrics",

@@ -39,6 +39,12 @@ bt-механика сама даёт конвенцию «сигнал по з�
 проверяет стоп по закрытию; её дело — пометить день касания сигналом
 выхода (`broker.stop_touch_bar`) и не подавать вход на этом закрытии
 (приоритет выхода, конвенция 3).
+
+Дивиденды (веха M9 монорепы, этап 8): правила читают дивиденд-скорректированный
+ряд (`engine_bt.dividends.adjusted_frame`) — бары до ex-дня приведены к шкале
+конца периода, и отсечка не выглядит для индикатора обвалом; сырой ряд
+остаётся у библиотеки — по нему исполняются приказы, считается бюджет, стоп
+и кривая капитала.
 """
 
 from __future__ import annotations
@@ -88,7 +94,8 @@ class SignalCollector:
 def _operand_series(data, operand: dict[str, Any]) -> pd.Series:
     """Операнд DSL → Series значений по барам (форма — ровно один ключ).
 
-    data — `Strategy.data`: колонки Open/High/Low/Close и индекс.
+    data — ряд цен: `Strategy.data` библиотеки (колонки Open/High/Low/Close
+    и индекс) либо дивиденд-скорректированный DataFrame той же формы.
     """
     keys = set(operand.keys())
     if len(keys) != 1:
@@ -190,21 +197,30 @@ def _rule_signals(data, entry_rule: dict[str, Any] | None,
     return entry, exit_series, (exit_kind if exit_rule else None)
 
 
-def compile_strategy(passport: dict[str, Any]) -> type[Strategy]:
+def compile_strategy(passport: dict[str, Any],
+                     indicator_frame: pd.DataFrame | None = None,
+                     ) -> type[Strategy]:
     """Паспорт DSL (валидированный) → класс Strategy для backtesting.py.
 
     Класс собирается детерминированным кодом из паспорта — не код от LLM
     (ст. IV); исполнение правил — в `next()`, сигналы — side-effect.
     Приказы подаются с бара начала периода паспорта (`trade_from`): бары
     раньше него — прогрев индикаторов.
-    """
+
+    `indicator_frame` — дивиденд-скорректированный ряд цен (веха M9 монорепы,
+    этап 8): правила читают его вместо сырого ряда библиотеки — отсечка не
+    выглядит для индикатора обвалом. Исполнение, бюджет, стоп и кривая
+    капитала остаются на сырых ценах (`data`). None — правила читают сырой
+    ряд (дивиденды выключены или событий нет)."""
     trade_from = pd.Timestamp(passport["period"]["from"])
 
     class CompiledStrategy(Strategy):
         def init(self) -> None:
             self.collector = SignalCollector(self.data.index)
+            # правила видят скорректированный ряд, когда он задан
+            source = self.data if indicator_frame is None else indicator_frame
             self._entry, self._exit, self._exit_kind = _rule_signals(
-                self.data, passport["entry"], passport.get("exit"),
+                source, passport["entry"], passport.get("exit"),
                 self.data.index,
             )
             sizing = passport["position"]

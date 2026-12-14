@@ -35,6 +35,11 @@ def _task(row: pd.DataFrame, entry: dict, exit_: dict | None = None,
     if exit_:
         passport["exit"] = exit_
     passport.update(overrides)
+    actions = passport.get("corporate_actions") or {}
+    dividends = (
+        {} if actions.get("dividends", "cash") == "off"
+        else {"dividends": {"tax_rate": 0.13, "events": []}}
+    )
     return {
         "schema_version": "task-v1",
         "user_id": "tester",
@@ -51,6 +56,10 @@ def _task(row: pd.DataFrame, entry: dict, exit_: dict | None = None,
             {"date": day, "annual_rate_pct": 16.0}
             for day in row.index.strftime("%Y-%m-%d").tolist()
         ],
+        # блок дивидендов обязателен при режиме cash паспорта (умолчание
+        # DSL, веха M9 монорепы, этап 8): тесты прочей механики идут без
+        # событий; паспорт с dividends: off блока не несёт
+        **dividends,
     }
 
 
@@ -328,7 +337,7 @@ def test_gap_up_buys_max_lots_at_open():
         "status": "executed", "quantity": 400, "price": 250.0,
         "reason": None, "planned_quantity": 952, "ref_close": 105.0,
         "open_price": 250.0, "budget": 100_000.0, "cost": 100_000.0,
-        "cash": 100_000.0,
+        "cash": 100_000.0, "exit_on_ex_date": False,
     }
     assert result["orders"][1]["reason"] == "period_end"
 
@@ -351,7 +360,7 @@ def test_gap_up_cancels_entry_shares_mode():
         "status": "cancelled", "quantity": 0, "price": None,
         "reason": "insufficient_funds", "planned_quantity": 960,
         "ref_close": 105.0, "open_price": 250.0, "budget": None,
-        "cost": 240_000.0, "cash": 100_000.0,
+        "cost": 240_000.0, "cash": 100_000.0, "exit_on_ex_date": False,
     }]
 
 
