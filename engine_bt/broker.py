@@ -10,7 +10,7 @@
 
 Библиотека backtesting.py 0.6.6 не правится: `Backtest.run` строит брокера
 из `Backtest._broker`, и `BudgetBacktest` подставляет туда `BudgetBroker`.
-Брокер добавляет к библиотечному три вещи:
+Брокер добавляет к библиотечному пять вещей:
 - приказ входа в percent-режиме (`BudgetOrder`) несёт бюджет, а не размер:
   `size` вычисляется на открытии целевого дня — как реальный приказ «купить
   на сумму»; маржу, комиссию и открытие сделки по-прежнему проверяет и
@@ -18,7 +18,19 @@
 - приказ, которому бюджета нет даже на один лот, снимается до вызова
   библиотеки (её проверка маржи делила бы комиссию на нулевой размер);
 - каждый приказ пишется в `journal` с исходом: исполнен, отменён брокером
-  из-за нехватки средств (штучный режим) или не дошёл до исполнения.
+  из-за нехватки средств (штучный режим) или не дошёл до исполнения;
+- выход из сделки несёт симметричное проскальзывание (веха M9, этап 5):
+  библиотека применяет спред только ко входу («adjustment was already made
+  when buying») и закрывает сделки по сырой цене; `_reduce_trade` — единая
+  точка всякого выхода — применяет к ней библиотечный же `_adjusted_price`:
+  продажа дешевле на спред, комиссия выхода — от суммы исполнения;
+- стоп по касанию внутри дня (решение владельца 2026-12-14): после
+  исполнения приказов открытия `_process_stop_touch` проверяет минимум
+  свечи против уровня «цена входа × (1 − percent/100)» и закрывает сделку
+  в тот же бар — по уровню, а при открытии ниже уровня (гэп) — по
+  открытию. Библиотечный стоп-приказ (`Trade.sl`) не подходит: ему нужен
+  уровень при подаче, а здесь уровень — процент от цены входа, которая
+  известна только на открытии.
 
 Сведения дня решения хранятся на самом приказе (`Order.intent`), а не
 в словаре по id: id освобождённого объекта интерпретатор переиспользует.
@@ -37,7 +49,7 @@ from dataclasses import dataclass
 from datetime import date
 from functools import partial
 
-from backtesting.backtesting import Backtest, Order, _Broker
+from backtesting.backtesting import Backtest, Order, Trade, _Broker
 
 
 @dataclass(frozen=True)
@@ -83,11 +95,19 @@ class BudgetBroker(_Broker):
     """Брокер библиотеки с приказом «по бюджету» и журналом приказов.
     Строится `BudgetBacktest`; стратегия подаёт вход через `place_entry`."""
 
-    def __init__(self, *, sizing: OrderSizing, **kwargs) -> None:
+    def __init__(self, *, sizing: OrderSizing,
+                 stop_percent: float | None = None, **kwargs) -> None:
         super().__init__(**kwargs)
         self._lot = sizing.lot
         self._cost_rate = sizing.cost_rate
+        self._stop_percent = stop_percent
+        """Процент стопа от цены входа (правило `stop(p)` паспорта); None —
+        стопа в паспорте нет."""
         self.journal: list[dict] = []
+        self.stop_touch_bar: int | None = None
+        """Номер бара последнего срабатывания стопа по касанию; None — не
+        срабатывал. Стратегия читает его в `next()`: день касания несёт
+        сигнал выхода."""
         self._exit_signal_date: str | None = None
         """День решения приказа выхода, который стратегия подала последним:
         библиотека создаёт этот приказ без вызова `new_order`."""
@@ -146,6 +166,51 @@ class BudgetBroker(_Broker):
         queued = list(self.orders)
         super()._process_orders()
         self._log_outcomes(queued, open_price)
+        self._process_stop_touch(open_price)
+
+    def _reduce_trade(self, trade: Trade, price: float, size: float,
+                      time_index: int) -> None:
+        """Всякий выход из сделки — с симметричным проскальзыванием (веха
+        M9, этап 5): та же доля против позиции, что у входа. Библиотека
+        применяет `_adjusted_price` только к приказам открытия, выход она
+        закрывает по сырой цене; здесь цена выхода проходит через ту же
+        библиотечную функцию — продажа дешевле на спред, комиссия выхода —
+        от суммы исполнения (`_close_trade` считает её от переданной цены).
+        Зеркально векторной половине (engine_vector._close_position)."""
+        super()._reduce_trade(
+            trade, self._adjusted_price(size, price), size, time_index,
+        )
+
+    def _process_stop_touch(self, open_price: float) -> None:
+        """Стоп по касанию после исполнения приказов открытия (решение
+        владельца 2026-12-14, веха M9, этап 5): у каждой открытой сделки
+        уровень = цена входа × (1 − percent/100); минимум свечи коснулся
+        уровня — выход в этот же бар по уровню, а если открытие уже ниже
+        уровня (гэп через стоп) — по открытию. Сделка, открытая на открытии
+        этого же бара, тоже проверяется: робот ставит стоп сразу после
+        покупки. Выход идёт через `_reduce_trade` тем же путём, что выход
+        по правилу, — с симметричным спредом; запись журнала — с причиной
+        `stop_touch`, день решения и исполнения — день касания."""
+        if self._stop_percent is None:
+            return
+        low = float(self._data._current_value("Low"))
+        for trade in list(self.trades):
+            level = trade.entry_price * (1.0 - self._stop_percent / 100.0)
+            if low > level:
+                continue
+            raw = min(level, open_price)
+            quantity = int(trade.size)
+            self._reduce_trade(trade, raw, -trade.size, self._i)
+            self.stop_touch_bar = self._i
+            today = self._today().isoformat()
+            self.journal.append({
+                "kind": "exit", "side": "sell", "exec_date": today,
+                "signal_date": today, "status": "executed",
+                "reason": "stop_touch", "quantity": quantity,
+                "price": float(trade.exit_price),
+                "ref_close": None, "open_price": None, "cost": None,
+                "budget": None, "cash": None, "planned_quantity": None,
+            })
 
     def _resolve_budget_orders(self, open_price: float) -> None:
         """Размер приказа «по бюджету» — по фактическому открытию целевого
@@ -253,12 +318,16 @@ class BudgetBroker(_Broker):
 
 class BudgetBacktest(Backtest):
     """`Backtest` с брокером `BudgetBroker`: точка подмены — `Backtest._broker`
-    (partial), из которого `run()` строит брокера на данных прогона."""
+    (partial), из которого `run()` строит брокера на данных прогона.
+    `stop_percent` — процент стопа паспорта (правило `stop(p)`), брокер
+    проверяет касание внутри бара."""
 
-    def __init__(self, *args, sizing: OrderSizing, **kwargs) -> None:
+    def __init__(self, *args, sizing: OrderSizing,
+                 stop_percent: float | None = None, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self._broker = partial(
             BudgetBroker, **self._broker.keywords, sizing=sizing,
+            stop_percent=stop_percent,
         )
 
 

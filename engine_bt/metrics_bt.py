@@ -109,9 +109,9 @@ def exposure(positions: list[int]) -> float:
 def buyhold_return(capital: float, first_open: float, last_close: float,
                    lot: int, spread: float, commission: float) -> float:
     """«Купить и держать»: сопоставимые издержки — вход по первому
-    открытию с проскальзыванием (комиссия входа — от скорректированной
-    цены, как у bt), закрытие по последнему закрытию, комиссия выхода —
-    от сырой цены; floor до лотов, как у стратегии."""
+    открытию и условный выход по последнему закрытию, оба с симметричным
+    проскальзыванием (веха M9, этап 5) и комиссией от суммы исполнения;
+    floor до лотов, как у стратегии."""
     if first_open <= 0 or capital <= 0:
         return 0.0
     fill = first_open * (1.0 + spread)
@@ -119,7 +119,8 @@ def buyhold_return(capital: float, first_open: float, last_close: float,
     if qty <= 0:
         return 0.0
     cash = capital - qty * fill - qty * fill * commission
-    end = cash + qty * last_close - qty * last_close * commission
+    exit_fill = last_close * (1.0 - spread)
+    end = cash + qty * exit_fill - qty * exit_fill * commission
     return end / capital - 1.0
 
 

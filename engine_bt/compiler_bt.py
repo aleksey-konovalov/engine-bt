@@ -30,6 +30,15 @@ bt-механика сама даёт конвенцию «сигнал по з�
 - каждый приказ пишется в журнал с исходом (брокер, `engine_bt/broker.py`):
   бюджета нет на один лот или стоимости не хватило — приказ отменён с
   причиной и числами, сигнал не сгорает молча.
+
+Стоп по касанию (решение владельца 2026-12-14, веха M9, этап 5): правило
+`stop(p)` — единственное, что исполняется не на следующем открытии. Уровень
+считается от фактической цены входа, поэтому проверяет его брокер после
+исполнения приказов открытия (`BudgetBroker._process_stop_touch`): минимум
+свечи коснулся уровня — сделка закрывается в тот же бар. Стратегия не
+проверяет стоп по закрытию; её дело — пометить день касания сигналом
+выхода (`broker.stop_touch_bar`) и не подавать вход на этом закрытии
+(приоритет выхода, конвенция 3).
 """
 
 from __future__ import annotations
@@ -220,11 +229,6 @@ def compile_strategy(passport: dict[str, Any]) -> type[Strategy]:
             )
             lot = int(passport.get("lot_size", 1))
             self._lot = max(lot, 1)
-            self._stop_percent = (
-                passport["exit"]["percent"]
-                if passport.get("exit") and passport["exit"]["op"] == "stop"
-                else None
-            )
 
         def _place_entry(self) -> None:
             """Приказ входа по закрытию текущего (сигнального) бара — через
@@ -267,16 +271,11 @@ def compile_strategy(passport: dict[str, Any]) -> type[Strategy]:
                 # строка сигналов заполняется пустой (префикс сборщика)
                 return
             entry_signal = bool(self._entry.iloc[i])
-            exit_signal = bool(self._exit.iloc[i])
-            # стоп-выход: закрытие <= цена входа * (1 - percent/100) —
-            # сигнал закрытия этого бара, исполнение по открытию t+1
-            if (self._stop_percent is not None and self.position.size > 0
-                    and any(
-                        self.data.Close[-1]
-                        <= t.entry_price * (1.0 - self._stop_percent / 100.0)
-                        for t in self.trades
-                    )):
-                exit_signal = True
+            # стоп по касанию исполнен брокером внутри этого бара — день
+            # касания несёт сигнал выхода; далее общий путь: позиция уже
+            # закрыта, вход на этом закрытии не подаётся (конвенция 3)
+            exit_signal = (bool(self._exit.iloc[i])
+                           or self._broker.stop_touch_bar == i)
             self.collector.add(entry_signal, exit_signal,
                                int(self.position.size))
             if exit_signal:

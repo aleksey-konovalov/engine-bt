@@ -303,9 +303,11 @@ class OrderRecord(BaseModel):
     price: float | None = None
     reason: (
         Literal["insufficient_funds", "budget_below_lot", "size_below_lot",
-                "period_end"]
+                "period_end", "stop_touch"]
         | None
     ) = None
+    """stop_touch — выход по стопу от касания уровня внутри дня (веха M9,
+    этап 5): исполнен в день касания, сигнал и исполнение — одна дата."""
     planned_quantity: int | None = Field(default=None, ge=0)
     ref_close: float | None = None
     open_price: float | None = None

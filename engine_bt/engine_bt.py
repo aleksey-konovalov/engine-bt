@@ -5,17 +5,19 @@
 сверочными параметрами (комиссия и spread из б.п. паспорта), сбор сделок,
 кривой капитала, сигналов и метрик в формат результата монорепо.
 
-bt-семантика издержек (проверена прогоном 0.6.6): spread ухудшает цену
-входа (buy: open*(1+spread)), выход по сырой цене; комиссия — доля оборота
-на обеих ногах. Векторная половина воспроизводит ту же семантику, поэтому
+bt-семантика издержек (проверена прогоном 0.6.6): библиотека ухудшает
+цену входа (buy: open*(1+spread)), выход закрывает по сырой цене. С вехи
+M9 (этап 5) издержки симметричны: собственный брокер применяет spread
+и к выходу (`BudgetBroker._reduce_trade`), комиссия — доля оборота на
+обеих ногах. Векторная половина воспроизводит ту же семантику, поэтому
 цены сделок обеих половин сходятся точно (ст. V).
 
 Конечное состояние — правило 6 конвенций (END_OF_DATA_CLOSE): открытая
-на конец периода позиция закрывается по ПОСЛЕДНЕМУ ЗАКРЫТИЮ с комиссией
-выхода, без проскальзывания (выход по сырой цене). Умолчание bt 0.6.6
+на конец периода позиция закрывается по ПОСЛЕДНЕМУ ЗАКРЫТИЮ как всякая
+продажа — с проскальзыванием и комиссией выхода. Умолчание bt 0.6.6
 (finalize_trades=True) закрывало по ОТКРЫТИЮ последнего бара — против
 конвенции и векторной половины (факт 2026-11-26); обёртка закрывает
-позиция сама (finalize_trades=False + синтетический выход) — правка
+позицию сама (finalize_trades=False + синтетический выход) — правка
 2026-12-01, решение владельца (правки engine-bt разрешены).
 
 Журнал приказов (решение владельца 2026-12-14, веха M9): прогон идёт через
@@ -24,6 +26,12 @@ bt-семантика издержек (проверена прогоном 0.6.
 обёртка дописывает в журнал неисполненные до конца периода приказы входа
 и закрытие конца периода, затем сортирует записи по дню решения — тот же
 порядок, что в векторной половине.
+
+Стоп по касанию (решение владельца 2026-12-14, веха M9, этап 5): процент
+стопа уходит брокеру (`stop_percent`), тот проверяет минимум свечи против
+уровня после исполнения приказов открытия и закрывает сделку в тот же
+бар с записью журнала `stop_touch`. Позиции, закрытой стопом в последний
+бар, синтетическое закрытие конца периода уже не нужно.
 
 Прогрев с запасом истории (веха M9, этап 2): блок `warmup` — бары строго
 до периода. Обёртка ставит их впереди свечей периода в один ряд данных
@@ -152,6 +160,11 @@ def run_task(task_payload: dict) -> dict:
     spread = spread_bp / 10_000.0
     capital = float(passport["capital"])
     lot = int(passport.get("lot_size", 1))
+    stop_percent = (
+        passport["exit"]["percent"]
+        if passport.get("exit") and passport["exit"]["op"] == "stop"
+        else None
+    )
 
     bt = BudgetBacktest(
         frame, strategy_class, cash=capital, commission=commission,
@@ -163,6 +176,9 @@ def run_task(task_payload: dict) -> dict:
         sizing=OrderSizing(
             lot=lot, cost_rate=(spread_bp + commission_bp) / 10_000.0,
         ),
+        # стоп по касанию проверяет брокер — уровень считается от
+        # фактической цены входа (веха M9, этап 5)
+        stop_percent=stop_percent,
     )
     stats = bt.run()
     strategy = stats["_strategy"]
@@ -188,41 +204,48 @@ def run_task(task_payload: dict) -> dict:
     ]
 
     exit_fee = 0.0
+    exit_mark_loss = 0.0
     open_trades = strategy.trades  # открытая позиция в таблицу _trades не попадает
     if open_trades:
-        # Правило 6 конвенций: выход по последнему закрытию — сырая цена
-        # (без проскальзывания), комиссия выхода от неё; pnl и итоговая
-        # точка кривой — как в векторной половине (engine_vector,
-        # _close_position): pnl = (выход − вход)·размер − обе комиссии.
-        # Инструмент один, exclusive_orders — открытая сделка не больше одной.
+        # Правило 6 конвенций: выход по последнему закрытию как всякая
+        # продажа — с симметричным проскальзыванием и комиссией выхода;
+        # pnl и итоговая точка кривой — как в векторной половине
+        # (engine_vector, _close_position): pnl = (выход − вход)·размер −
+        # обе комиссии. Инструмент один, exclusive_orders — открытая сделка
+        # не больше одной.
         trade = open_trades[0]
         quantity = int(abs(trade.size))
-        amount_out = last_close * quantity
+        exit_price = last_close * (1.0 - spread)
+        amount_out = exit_price * quantity
         fee_out = commission * amount_out
         fee_in = commission * float(trade.entry_price) * quantity
         pnl = (
-            (last_close - float(trade.entry_price)) * float(trade.size)
+            (exit_price - float(trade.entry_price)) * float(trade.size)
             - fee_out - fee_in
         )
         trades.append(Trade(
             entry_date=trade.entry_time.date().isoformat(),
             entry_price=float(trade.entry_price),
             exit_date=equity.index[-1].date().isoformat(),
-            exit_price=last_close,
+            exit_price=exit_price,
             quantity=quantity,
             commission=fee_in + fee_out,
             pnl=pnl,
         ))
         exit_fee = fee_out
+        # последняя точка кривой библиотеки — отметка по сырой цене закрытия;
+        # продажа дешевле на спред — разница уходит из капитала
+        exit_mark_loss = (last_close - exit_price) * quantity
 
     equity_curve = [
         {"date": ts.date().isoformat(), "equity": float(value)}
         for ts, value in equity.items()
     ]
-    if exit_fee:
+    if exit_fee or exit_mark_loss:
         # финальная точка — после закрытия позиции: отметка по закрытию
-        # минус комиссия выхода (векторная половина: equity = cash)
-        equity_curve[-1]["equity"] -= exit_fee
+        # минус проскальзывание продажи и комиссия выхода (векторная
+        # половина: equity = cash)
+        equity_curve[-1]["equity"] -= exit_fee + exit_mark_loss
     bar_signals = [
         {
             "date": ts.date().isoformat(),
@@ -249,7 +272,7 @@ def run_task(task_payload: dict) -> dict:
             "signal_date": equity.index[-1].date().isoformat(),
             "exec_date": equity.index[-1].date().isoformat(),
             "status": "executed", "reason": "period_end",
-            "quantity": quantity, "price": last_close,
+            "quantity": quantity, "price": exit_price,
         })
     orders = [
         OrderRecord(**entry) for entry in sorted(

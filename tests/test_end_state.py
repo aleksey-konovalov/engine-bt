@@ -1,11 +1,12 @@
 """Конечное состояние (правило 6 конвенций, END_OF_DATA_CLOSE): позиция,
-открытая на конец данных, закрывается по ПОСЛЕДНЕМУ ЗАКРЫТИЮ с комиссией
-выхода, без проскальзывания (выход по сырой цене). Умолчание bt 0.6.6
-(finalize_trades=True) закрывало по открытию последнего бара — против
-конвенции и векторной половины (факт 2026-11-26, синтетика open==close
-маскировала); обёртка закрывает сама: finalize_trades=False +
-синтетический выход. Эталонный ряд — open≠close на каждом баре, все
-ожидания посчитаны вручную."""
+открытая на конец данных, закрывается по ПОСЛЕДНЕМУ ЗАКРЫТИЮ как всякая
+продажа — с проскальзыванием против позиции и комиссией выхода (этап 5
+вехи M9, симметричные издержки; прежде выход был по сырой цене с одной
+комиссией). Умолчание bt 0.6.6 (finalize_trades=True) закрывало по
+открытию последнего бара — против конвенции и векторной половины (факт
+2026-11-26, синтетика open==close маскировала); обёртка закрывает сама:
+finalize_trades=False + синтетический выход. Эталонный ряд — open≠close на
+каждом баре, ожидания посчитаны вручную."""
 
 import pandas as pd
 import pytest
@@ -121,8 +122,8 @@ def test_open_position_closes_at_last_close():
 
 def test_natural_exit_is_not_touched():
     """Выход по правилу до конца данных остаётся как исполнен: цена
-    выхода — сырое ОТКРЫТИЕ бара исполнения (96.0, 2024-01-23),
-    синтетического закрытия по последнему бару нет."""
+    выхода — ОТКРЫТИЕ бара исполнения (96.0, 2024-01-23; проскальзывание
+    здесь нулевое), синтетического закрытия по последнему бару нет."""
     result = run_task(_task(_row(falls_back=True), ENTRY, EXIT))
     assert len(result["trades"]) == 1
     trade = result["trades"][0]
@@ -156,6 +157,33 @@ def test_zero_costs_end_state_exact():
     cash_left = 100_000.0 - 106.0 * qty
     assert result["equity_curve"][-1]["equity"] == pytest.approx(
         cash_left + 105.0 * qty
+    )
+
+
+def test_end_state_with_sell_slippage():
+    """Конец периода с проскальзыванием 50 б.п.: вход по 106 × 1,005,
+    выход по последнему закрытию 105 × 0,995 = 104,475 — как всякая
+    продажа; комиссия выхода — от суммы исполнения; финальная точка кривой
+    — после продажи (ревью M2, п. 3.2)."""
+    task = _task(_row(falls_back=False), ENTRY)
+    task["passport"]["costs"] = {"commission_bp": COMMISSION_BP,
+                                 "slippage_bp": 50.0}
+    result = run_task(task)
+    trade = result["trades"][0]
+    qty, entry_price = trade["quantity"], trade["entry_price"]
+    assert entry_price == pytest.approx(106.0 * 1.005)
+    exit_price = 105.0 * 0.995
+    assert trade["exit_price"] == pytest.approx(exit_price)
+    fee_in = COMMISSION_BP / 10_000 * entry_price * qty
+    fee_out = COMMISSION_BP / 10_000 * exit_price * qty
+    assert trade["commission"] == pytest.approx(fee_in + fee_out)
+    assert trade["pnl"] == pytest.approx((exit_price - entry_price) * qty
+                                         - fee_in - fee_out)
+    cash_left = 100_000.0 - entry_price * qty - fee_in
+    final_equity = cash_left + exit_price * qty - fee_out
+    assert result["equity_curve"][-1]["equity"] == pytest.approx(final_equity)
+    assert result["metrics"]["total_return"] == pytest.approx(
+        final_equity / 100_000.0 - 1.0
     )
 
 

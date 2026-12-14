@@ -31,7 +31,8 @@ def test_journal_entry_exit_and_period_end_on_reference_row():
     assert [o["exec_date"] for o in exits] == [t["exit_date"] for t in trades]
     assert exits[-1]["reason"] == "period_end"
     assert all(o["reason"] is None for o in exits[:-1])
-    # все выходы — сырая цена открытия (или закрытия конца периода)
+    # цена записи выхода — цена исполнения (издержки ряда нулевые: сырое
+    # открытие или закрытие конца периода)
     assert [o["price"] for o in exits] == [t["exit_price"] for t in trades]
     # сигнал входа на день раньше исполнения
     first = entries[0]
@@ -107,7 +108,7 @@ def test_last_day_entry_is_expired():
 
 def test_journal_exit_signal_date_is_the_signal_bar():
     """Выход по правилу: день решения — бар сигнала, исполнение — открытие
-    следующего бара с сырой ценой."""
+    следующего бара (издержки нулевые — сырая цена)."""
     row = _gap_up_row()
     # выход по порогу: close 90 < 95 впервые на баре 4 — исполнение bar 5
     task = _task(row, entry={"op": "threshold_above",

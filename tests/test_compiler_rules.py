@@ -175,11 +175,18 @@ def test_last_bar_signal_not_executed():
     assert result["bar_signals"][-1]["position"] == 0
 
 
-def test_stop_rule_exits_next_open():
-    # стоп 5% на падающем ряде: цикл «вход (порог 1.0 всегда истин) ->
-    # стоп-выход -> вход»; стоп-выход — по сырой цене открытия следующего
-    # дня после пробоя; последняя сделка не стопится (пробоя нет) и
-    # закрывается концом периода по последнему закрытию
+def test_stop_rule_exits_on_touch_day():
+    # стоп 5% на падающем ряде (195, 190, … шаг 5): цикл «вход по порогу
+    # 1.0 (всегда истин) -> касание уровня -> выход в тот же день -> вход».
+    # Бары ряда плоские (открытие = закрытию = минимуму), поэтому день
+    # касания всегда открывается уже ниже уровня — выход по открытию, хуже
+    # уровня (выход ровно по уровню показывают test_stop_touch.py на барах с
+    # явными минимумами). Первый вход — открытие бара 2 (185), уровень
+    # 175,75: бар 3 (180) не касается, бар 4 открывается ниже уровня (175).
+    # Сигнал входа бара касания сгорает (приоритет выхода), следующий вход —
+    # бар 6 (165), его уровень 156,75 задевает бар 8 (155). Последняя
+    # сделка уровня не касается (минимум 100 выше 99,75) и закрывается
+    # концом периода по последнему закрытию
     row = load("uptrend_20").iloc[::-1].reset_index(drop=True)
     row.index = pd.bdate_range("2015-01-05", periods=len(row))
     task = _task(row, entry={"op": "threshold_above",
@@ -187,18 +194,30 @@ def test_stop_rule_exits_next_open():
                  exit_={"op": "stop", "percent": 5.0})
     result = run_task(task)
     trades = result["trades"]
-    assert len(trades) >= 1
-    last_date = row.index[-1].strftime("%Y-%m-%d")
+    first = trades[0]
+    assert first["entry_date"] == row.index[2].date().isoformat()
+    assert first["entry_price"] == pytest.approx(185.0)
+    assert first["exit_date"] == row.index[4].date().isoformat()
+    assert first["exit_price"] == pytest.approx(175.0)  # < уровня 175,75
+    assert trades[1]["entry_date"] == row.index[6].date().isoformat()
+    assert trades[1]["exit_date"] == row.index[8].date().isoformat()
     for t in trades[:-1]:
-        assert t["exit_price"] is not None
-        assert t["exit_price"] <= t["entry_price"] * (1.0 - 5.0 / 100.0) * 1.001
+        assert t["exit_date"] > t["entry_date"]
+        assert t["exit_price"] < t["entry_price"] * 0.95
+        assert t["exit_price"] == row["low"].loc[pd.Timestamp(t["exit_date"])]
+    stops = [o for o in result["orders"] if o["reason"] == "stop_touch"]
+    assert len(stops) == len(trades) - 1
+    assert all(o["signal_date"] == o["exec_date"] for o in stops)
+    last_date = row.index[-1].strftime("%Y-%m-%d")
     tail = trades[-1]
     assert tail["exit_date"] == last_date  # закрытие конца периода
 
 
 def test_commission_and_slippage_bt_semantics():
-    # bt 0.6.6: spread ухудшает только вход; комиссия входа — от
-    # скорректированной цены, комиссия выхода — от сырой
+    # симметричные издержки (веха M9, этап 5): spread ухудшает вход И выход
+    # на одну долю, комиссия каждой ноги — от суммы её исполнения.
+    # flat 100: вход по 100 × 1,005 = 100,5, закрытие конца периода —
+    # по 100 × 0,995 = 99,5
     row = load("commission_lot_10")
     task = _task(row, entry={"op": "threshold_above",
                              "operand": {"price": "close"}, "threshold": 99.0},
@@ -206,10 +225,11 @@ def test_commission_and_slippage_bt_semantics():
     result = run_task(task)
     trade = result["trades"][0]
     assert trade["entry_price"] == pytest.approx(100.5)  # 100*(1+0.005)
+    assert trade["exit_price"] == pytest.approx(99.5)    # 100*(1-0.005)
     qty = trade["quantity"]
-    # вход: 985*100.5*0.01 = 989.93; выход: 985*100*0.01 = 985.00
+    # вход: 985*100.5*0.01 = 989.925; выход: 985*99.5*0.01 = 980.075
     assert trade["commission"] == pytest.approx(qty * 100.5 * 0.01
-                                                + qty * 100.0 * 0.01)
+                                                + qty * 99.5 * 0.01)
 
 
 def test_percent_sizing_from_execution_open():
@@ -680,8 +700,9 @@ def test_duplicate_dates_rejected_before_run():
 
 def _stop_gap_row() -> pd.DataFrame:
     """Ряд с гэпом через уровень стопа: вход по порогу (close 110 бара 3,
-    исполнение open 115 бара 4), затем обрыв — закрытие бара 7 ниже уровня
-    стопа, открытие бара 8 ещё ниже (через уровень, худшая цена выхода)."""
+    исполнение open 115 бара 4), затем обрыв — бар 6 (90) уровня 86,25 ещё
+    не касается, бар 7 открывается ниже уровня (85) — выход по открытию,
+    худшая цена против уровня."""
     dates = pd.bdate_range("2015-01-05", periods=9)
     opens = [100.0, 100.0, 100.0, 110.0, 115.0, 120.0, 90.0, 85.0, 50.0]
     closes = [100.0, 100.0, 100.0, 110.0, 115.0, 120.0, 90.0, 85.0, 80.0]
@@ -697,11 +718,12 @@ def _stop_gap_row() -> pd.DataFrame:
     )
 
 
-def test_stop_gap_through_level_exits_at_worse_open():
-    """Гэп через стоп (ревью M2, п. 4.2): конвенция «стоп исполняется по
-    открытой цене следующего бара» — при гэпе вниз цена выхода хуже уровня
-    стопа, выход по открытию, не по уровню. percent 90; размер считается
-    по открытию исполнения 115 (редакция 2026-12-14)."""
+def test_stop_gap_through_level_exits_at_open():
+    """Гэп через стоп (стоп по касанию, этап 5 вехи M9): уровень
+    115 × 0,75 = 86,25; бар 6 (минимум 89,5) его не касается, бар 7
+    открывается ниже уровня — выход в этот же день по открытию 85, а не по
+    уровню и не по закрытию. percent 90; размер считается по открытию
+    исполнения 115 (редакция 2026-12-14)."""
     row = _stop_gap_row()
     task = _task(row, entry={"op": "threshold_above",
                              "operand": {"price": "close"}, "threshold": 104.0},
@@ -715,9 +737,14 @@ def test_stop_gap_through_level_exits_at_worse_open():
     assert trade["entry_date"] == row.index[4].date().isoformat()
     assert trade["entry_price"] == pytest.approx(115.0)
     assert trade["quantity"] == 782
-    # уровень стопа 115×0.75 = 86.25: close бара 7 (85) ниже — сигнал,
-    # исполнение по open бара 8 (50) — хуже уровня, гэп прошёл через стоп
     stop_level = 115.0 * (1.0 - 25.0 / 100.0)
-    assert trade["exit_date"] == row.index[8].date().isoformat()
-    assert trade["exit_price"] == pytest.approx(50.0)
+    assert result["bar_signals"][6]["exit_signal"] is False
+    assert result["bar_signals"][7]["exit_signal"] is True
+    assert trade["exit_date"] == row.index[7].date().isoformat()
+    assert trade["exit_price"] == pytest.approx(85.0)
     assert trade["exit_price"] < stop_level
+    stop = result["orders"][-1]
+    assert (stop["reason"], stop["quantity"], stop["price"]) == (
+        "stop_touch", 782, pytest.approx(85.0),
+    )
+    assert stop["signal_date"] == stop["exec_date"] == trade["exit_date"]
