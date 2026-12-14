@@ -290,6 +290,7 @@ def run_task(task_payload: dict) -> dict:
         positions=positions,
         capital=capital,
         buyhold=buyhold,
+        key_rate={point.date: point.annual_rate_pct for point in task.key_rate},
     )
 
     result = BacktestResult(

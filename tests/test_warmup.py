@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import pandas as pd
 import pytest
+from pydantic import ValidationError
 
 from engine_bt.engine_bt import TaskRejected, run_task
 from engine_bt.models import BacktestTask
@@ -153,3 +154,13 @@ def test_task_without_warmup_parses_as_before():
     assert BacktestTask.model_validate(task).warmup is None
     task["warmup"] = None
     assert BacktestTask.model_validate(task).warmup is None
+
+
+def test_task_without_key_rate_rejected():
+    """Ряд ключевой ставки ЦБ обязателен (веха M9 монорепо, этап 6, Р3):
+    Sharpe без безрисковой ставки не считается — задача без блока
+    отвергается, молчаливого rf=0 нет."""
+    task = _warmup_task(0)
+    del task["key_rate"]
+    with pytest.raises(ValidationError, match="key_rate"):
+        BacktestTask.model_validate(task)

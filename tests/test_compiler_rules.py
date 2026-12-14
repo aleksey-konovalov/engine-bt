@@ -45,6 +45,12 @@ def _task(row: pd.DataFrame, entry: dict, exit_: dict | None = None,
             "low": row["low"].tolist(), "close": row["close"].tolist(),
             "volume": row["volume"].tolist(),
         },
+        # ряд ключевой ставки ЦБ — обязателен (веха M9, этап 6): Sharpe
+        # без безрисковой ставки не считается; тестам — константа
+        "key_rate": [
+            {"date": day, "annual_rate_pct": 16.0}
+            for day in row.index.strftime("%Y-%m-%d").tolist()
+        ],
     }
 
 

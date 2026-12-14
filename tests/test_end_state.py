@@ -74,6 +74,11 @@ def _task(row: pd.DataFrame, entry: dict, exit_: dict | None = None) -> dict:
             "low": row["low"].tolist(), "close": row["close"].tolist(),
             "volume": row["volume"].tolist(),
         },
+        # ряд ключевой ставки ЦБ — обязателен (веха M9 монорепо, этап 6)
+        "key_rate": [
+            {"date": day, "annual_rate_pct": 16.0}
+            for day in row.index.strftime("%Y-%m-%d").tolist()
+        ],
     }
 
 
@@ -159,8 +164,12 @@ def test_calendar_gaps_carry_marks_without_candles():
     calendar = row.index.strftime("%Y-%m-%d").tolist()
     calendar.append("2024-01-29")
     row = row.drop(row.index[12])
+    task = _task(row, ENTRY)
+    # ось исполнения = календарь: ряд ставки обязан его покрывать целиком
+    task["key_rate"] = [{"date": day, "annual_rate_pct": 16.0}
+                        for day in calendar]
 
-    result = run_task({**_task(row, ENTRY), "calendar": calendar})
+    result = run_task({**task, "calendar": calendar})
 
     assert [point["date"] for point in result["equity_curve"]] == calendar
     gap = result["bar_signals"][12]

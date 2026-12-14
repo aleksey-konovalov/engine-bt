@@ -66,14 +66,30 @@ def volatility(equity: list[float]) -> float:
     return math.sqrt(var) * math.sqrt(ANNUALIZATION_DAYS)
 
 
-def sharpe(equity: list[float]) -> float | None:
-    """Разброса доходностей нет (кривая постоянна — на практике 0 сделок) —
-    None: оценки нет (веха M9 монорепо, этап 3), не ноль."""
-    rets = log_returns(equity)
-    if len(rets) < 2:
+def sharpe(
+    equity_curve: list[tuple[date, float]], key_rate: dict[date, float],
+) -> float | None:
+    """Sharpe по избыточным доходностям (веха M9 монорепо, этап 6, Р3) —
+    формула зеркальна vector-половине монорепо, расхождение ловит гейт:
+    безрисковая — ключевая ставка ЦБ на день (годовая, %; key_rate:
+    дата → проценты), дневная — ставка/252;
+    excess_i = ln(E_i/E_{i-1}) − rate(date_i)/100/252;
+    mean/std (ddof=1) × √252. Разброса нет (<2 точек или σ=0) — None:
+    оценки нет (этап 3), не ноль."""
+    excess: list[float] = []
+    for (prev_day, prev), (cur_day, cur) in itertools.pairwise(equity_curve):
+        if prev > 0 and cur > 0:
+            try:
+                rate = key_rate[cur_day]
+            except KeyError as exc:
+                raise ValueError(
+                    f"ряд ключевой ставки не покрывает день {cur_day.isoformat()}"
+                ) from exc
+            excess.append(math.log(cur / prev) - rate / 100.0 / ANNUALIZATION_DAYS)
+    if len(excess) < 2:
         return None
-    mean = sum(rets) / len(rets)
-    var = sum((x - mean) ** 2 for x in rets) / (len(rets) - 1)
+    mean = sum(excess) / len(excess)
+    var = sum((x - mean) ** 2 for x in excess) / (len(excess) - 1)
     std = math.sqrt(var)
     return None if std == 0 else mean / std * math.sqrt(ANNUALIZATION_DAYS)
 
@@ -109,9 +125,12 @@ def buyhold_return(capital: float, first_open: float, last_close: float,
 
 def compute_all(equity_curve: list[tuple[date, float]],
                 trade_pnls: list[float], positions: list[int],
-                capital: float, buyhold: float) -> dict[str, float | int | str | None]:
+                capital: float, buyhold: float,
+                key_rate: dict[date, float]) -> dict[str, float | int | str | None]:
     """Метрики результата; sharpe/win_rate — None без данных (этап 3 вехи
-    M9 монорепо): гейт сверяет None против None как равные."""
+    M9 монорепо): гейт сверяет None против None как равные. key_rate —
+    ряд ключевой ставки ЦБ (дата → годовые проценты, этап 6): без него
+    Sharpe не считается — ValueError."""
     eq = [e for _, e in equity_curve]
     dd, dd_start, dd_end = max_drawdown(eq)
     total = total_return(eq, capital)
@@ -124,7 +143,7 @@ def compute_all(equity_curve: list[tuple[date, float]],
         "drawdown_end": equity_curve[dd_end][0].isoformat()
         if len(eq) > dd_end >= 0 else None,
         "volatility": volatility(eq),
-        "sharpe": sharpe(eq),
+        "sharpe": sharpe(equity_curve, key_rate),
         "trades_count": len(trade_pnls),
         "win_rate": win_rate(trade_pnls),
         "exposure": exposure(positions),

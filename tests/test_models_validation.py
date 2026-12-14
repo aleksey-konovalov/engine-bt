@@ -63,6 +63,8 @@ def test_none_becomes_nan_in_bt_frame():
         "user_id": "tester",
         "passport": {"schema_version": "1"},
         "candles": _candles(volume=[None] * 5),
+        "key_rate": [{"date": "2024-01-0" + str(i), "annual_rate_pct": 16.0}
+                     for i in range(1, 6)],
     })
     frame = _candles_frame(task)
     assert frame["Volume"].isna().all()

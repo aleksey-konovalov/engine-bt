@@ -139,11 +139,24 @@ class WarmupCandleData(CandleData):
     dates: list[str] = Field(min_length=1)
 
 
+class KeyRateDay(BaseModel):
+    """Запись ряда ключевой ставки ЦБ (веха M9 монорепо, этап 6, Р3):
+    дата и годовая ставка в процентах — безрисковая ставка Шарпа."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    date: date
+    annual_rate_pct: float
+
+
 class BacktestTask(BaseModel):
     """Задача бэктеста: паспорт (сырой dict — валидация по JSON Schema)
     + владелец прогона + свечи. Свечи внутри задачи — v1 (InMemory);
     REST к сервису данных — после M1, за тем же входом. `warmup` —
-    необязательные бары прогрева до периода."""
+    необязательные бары прогрева до периода. `key_rate` — ряд ключевой
+    ставки ЦБ по торговым дням оси исполнения: блок ОБЯЗАТЕЛЬНЫЙ,
+    Sharpe без безрисковой ставки не считается (молчаливый rf=0 —
+    дефект, который веха M9 этап 6 чинит)."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -154,6 +167,7 @@ class BacktestTask(BaseModel):
     candles: CandleData
     calendar: list[date] | None = None
     warmup: WarmupCandleData | None = None
+    key_rate: list[KeyRateDay]
 
     @field_validator("calendar", mode="before")
     @classmethod
@@ -200,6 +214,43 @@ class BacktestTask(BaseModel):
             raise TaskRejected(
                 "объём в блоке warmup расходится со свечами периода: "
                 "отсутствует только в одном из блоков"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _check_key_rate(self) -> BacktestTask:
+        """Ряд ставки: даты уникальны и по возрастанию, ставки конечны
+        и положительны; ряд покрывает РОВНО ось исполнения (календарь,
+        а без него — даты свечей): пропущенный торговый день или лишний
+        день — отказ, воспроизводимость входов (ст. VI)."""
+        days = [point.date for point in self.key_rate]
+        if days != sorted(set(days)):
+            raise TaskRejected(
+                "блок key_rate: даты должны строго возрастать без повторов"
+            )
+        for point in self.key_rate:
+            if not math.isfinite(point.annual_rate_pct) or point.annual_rate_pct <= 0:
+                raise TaskRejected(
+                    f"блок key_rate: некорректная ставка на {point.date.isoformat()}: "
+                    f"{point.annual_rate_pct!r}"
+                )
+        axis = (
+            set(self.calendar)
+            if self.calendar is not None
+            else {date.fromisoformat(day) for day in self.candles.dates}
+        )
+        covered = set(days)
+        missing = sorted(axis - covered)
+        if missing:
+            raise TaskRejected(
+                "ряд ключевой ставки не покрывает торговые дни: "
+                + ", ".join(day.isoformat() for day in missing[:3])
+            )
+        extra = sorted(covered - axis)
+        if extra:
+            raise TaskRejected(
+                "блок key_rate несёт дни вне оси исполнения задачи: "
+                + ", ".join(day.isoformat() for day in extra[:3])
             )
         return self
 
