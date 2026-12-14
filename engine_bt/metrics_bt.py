@@ -74,8 +74,13 @@ def sharpe(
     безрисковая — ключевая ставка ЦБ на день (годовая, %; key_rate:
     дата → проценты), дневная — ставка/252;
     excess_i = ln(E_i/E_{i-1}) − rate(date_i)/100/252;
-    mean/std (ddof=1) × √252. Разброса нет (<2 точек или σ=0) — None:
-    оценки нет (этап 3), не ноль."""
+    mean/std (ddof=1) × √252. Оценки нет (None, этап 3), когда у доходностей
+    САМОЙ стратегии нет разброса (<2 точек или кривая капитала постоянная
+    — на практике 0 сделок), независимо от смены ключевой ставки внутри
+    окна (этап 7 вехи M9: прежде у постоянной кривой избыточная доходность
+    «шумела» от одной смены ставки и стратегия без сделок получала Sharpe
+    −26,3 на реальном ряде ЦБ), не ноль."""
+    returns: list[float] = []
     excess: list[float] = []
     for (prev_day, prev), (cur_day, cur) in itertools.pairwise(equity_curve):
         if prev > 0 and cur > 0:
@@ -85,13 +90,22 @@ def sharpe(
                 raise ValueError(
                     f"ряд ключевой ставки не покрывает день {cur_day.isoformat()}"
                 ) from exc
-            excess.append(math.log(cur / prev) - rate / 100.0 / ANNUALIZATION_DAYS)
-    if len(excess) < 2:
+            log_return = math.log(cur / prev)
+            returns.append(log_return)
+            excess.append(log_return - rate / 100.0 / ANNUALIZATION_DAYS)
+    if len(returns) < 2 or _sample_std(returns) == 0:
         return None
-    mean = sum(excess) / len(excess)
-    var = sum((x - mean) ** 2 for x in excess) / (len(excess) - 1)
-    std = math.sqrt(var)
-    return None if std == 0 else mean / std * math.sqrt(ANNUALIZATION_DAYS)
+    std = _sample_std(excess)
+    return None if std == 0 else (
+        sum(excess) / len(excess) / std * math.sqrt(ANNUALIZATION_DAYS)
+    )
+
+
+def _sample_std(values: list[float]) -> float:
+    """Выборочное стандартное отклонение (ddof=1)."""
+    mean = sum(values) / len(values)
+    var = sum((x - mean) ** 2 for x in values) / (len(values) - 1)
+    return math.sqrt(var)
 
 
 def win_rate(pnls: list[float]) -> float | None:

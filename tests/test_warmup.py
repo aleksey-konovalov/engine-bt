@@ -164,3 +164,29 @@ def test_task_without_key_rate_rejected():
     del task["key_rate"]
     with pytest.raises(ValidationError, match="key_rate"):
         BacktestTask.model_validate(task)
+
+
+def test_warmup_gives_long_window_its_history():
+    """Длинное окно (этап 7 вехи M9): цене, пересекающей свою SMA-200,
+    нужно 200 баров истории — прогрев даёт их до периода. В периоде из
+    100 баров три сделки (входы 14.10, 09.12, 03.02); без прогрева SMA-200
+    в периоде не определена — сигналов нет вовсе. Ожидания — независимый
+    расчёт по конвенциям монорепы (tests/reference.py)."""
+    rules = ({"op": "cross_above", "left": {"price": "close"}, "right": {"sma": 200}},
+             {"op": "cross_below", "left": {"price": "close"}, "right": {"sma": 200}})
+    task = _warmup_task(200, rules=rules)
+    assert len(task["warmup"]["dates"]) == 200
+    result = run_task(task)
+    assert [(t["entry_date"], t["quantity"], t["exit_date"]) for t in result["trades"]] == [
+        ("2015-10-14", 955, "2015-11-11"),
+        ("2015-12-09", 871, "2016-01-06"),
+        ("2016-02-03", 793, "2016-02-26"),
+    ]
+    assert result["equity_curve"][-1]["equity"] == pytest.approx(81_257.08, abs=0.01)
+    assert result["metrics"]["exposure"] == pytest.approx(0.57, abs=1e-6)
+    assert [o["signal_date"] for o in result["orders"] if o["kind"] == "entry"] == [
+        "2015-10-13", "2015-12-08", "2016-02-02",
+    ]
+    assert all(o["signal_date"] >= "2015-10-12" for o in result["orders"])
+    cold = run_task(_warmup_task(0, rules=rules))
+    assert cold["trades"] == [] and cold["orders"] == []

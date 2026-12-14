@@ -365,6 +365,59 @@ def test_shares_sizing_floors_to_lots():
     assert result["trades"][0]["quantity"] == 100
 
 
+def _freed_capital_row() -> pd.DataFrame:
+    """12 баров, open ≠ close: вход close > 104, выход close < 96 — три
+    сделки подряд, между входами убыток и прибыль (тот же ряд, что в
+    tests/verify_goldens.py монорепы)."""
+    bars = [
+        (100.0, 101.0, 99.0, 100.0),
+        (100.0, 106.0, 99.0, 105.0),   # сигнал входа
+        (110.0, 111.0, 95.0, 95.0),    # вход по 110 → убыток; сигнал выхода
+        (90.0, 92.0, 89.0, 91.0),      # выход по 90
+        (91.0, 93.0, 90.0, 92.0),
+        (92.0, 106.0, 91.0, 105.0),    # сигнал входа
+        (80.0, 81.0, 70.0, 71.0),      # вход по 80 → прибыль; сигнал выхода
+        (120.0, 121.0, 119.0, 120.0),  # выход по 120; снова сигнал входа
+        (100.0, 101.0, 99.0, 100.0),   # вход по 100 — на освободившийся капитал
+        (101.0, 102.0, 100.0, 101.0),
+        (103.0, 104.0, 102.0, 103.0),
+        (104.0, 105.0, 103.0, 104.0),  # конец периода
+    ]
+    columns = list(zip(*bars, strict=True))
+    return pd.DataFrame(
+        {"open": columns[0], "high": columns[1], "low": columns[2],
+         "close": columns[3], "volume": 1000.0},
+        index=pd.bdate_range("2015-01-05", periods=12),
+    )
+
+
+def test_percent_reentry_is_sized_on_freed_capital():
+    """Несколько входов, капитал освободился (этап 7 вехи M9): после
+    убытка первой сделки капитал 81 820, после прибыли второй — 122 700;
+    размеры входов считаются от капитала по факту, а не от стартового:
+    909 → 1022 → 1227 бумаг. Ожидания посчитаны вручную (издержки нулевые,
+    лот 1); те же числа — в tests/test_reference_crosscheck.py монорепы."""
+    row = _freed_capital_row()
+    task = _task(row, entry={"op": "threshold_above",
+                             "operand": {"price": "close"}, "threshold": 104.0},
+                 exit_={"op": "threshold_below",
+                        "operand": {"price": "close"}, "threshold": 96.0})
+    result = run_task(task)
+    idx = row.index
+    assert [(t["entry_date"], t["exit_date"]) for t in result["trades"]] == [
+        (idx[a].date().isoformat(), idx[b].date().isoformat()) for a, b in ((2, 3), (6, 7), (8, 11))
+    ]
+    assert [t["quantity"] for t in result["trades"]] == [909, 1022, 1227]
+    assert [t["entry_price"] for t in result["trades"]] == pytest.approx([110.0, 80.0, 100.0])
+    assert [t["exit_price"] for t in result["trades"]] == pytest.approx([90.0, 120.0, 104.0])
+    assert [t["pnl"] for t in result["trades"]] == pytest.approx([-18_180.0, 40_880.0, 4_908.0])
+    assert result["equity_curve"][-1]["equity"] == pytest.approx(127_608.0)
+    # журнал: капитал без позиции у каждого входа — по факту после сделок
+    entries = [o for o in result["orders"] if o["kind"] == "entry"]
+    assert [o["cash"] for o in entries] == pytest.approx([100_000.0, 81_820.0, 122_700.0])
+    assert [o["quantity"] for o in entries] == [909, 1022, 1227]
+
+
 def test_exit_signal_burns_entry_when_flat():
     # приоритет выхода (конвенция 3) — вход сгорает и вне позиции:
     # одновременные сигналы выхода и входа не открывают сделку (return
