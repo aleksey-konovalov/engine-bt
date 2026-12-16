@@ -240,9 +240,8 @@ def compile_strategy(passport: dict[str, Any],
                 sizing["shares"] if sizing["mode"] == "shares" else None
             )
             costs = passport["costs"]
-            self._cost_rate = (
-                (costs["slippage_bp"] + costs["commission_bp"]) / 10_000.0
-            )
+            self._spread_rate = costs["slippage_bp"] / 10_000.0
+            self._commission_rate = costs["commission_bp"] / 10_000.0
             lot = int(passport.get("lot_size", 1))
             self._lot = max(lot, 1)
 
@@ -268,7 +267,8 @@ def compile_strategy(passport: dict[str, Any],
                     signal_date=day, ref_close=close, cash=cash,
                     size=None, budget=budget,
                     planned=size_for_budget(
-                        budget, close, self._lot, self._cost_rate,
+                        budget, close, self._lot,
+                        self._spread_rate, self._commission_rate,
                     ),
                 )
                 return

@@ -147,3 +147,34 @@ def test_journal_entry_orders_follow_flat_entry_signals(name):
     assert [o["signal_date"] for o in entries] == [row.index[1].date().isoformat()]
     assert entries[0]["status"] == "executed"
     assert all(b["entry_signal"] for b in result["bar_signals"][1:])
+
+
+def test_order_cost_uses_execution_price_commission():
+    """Дефект ревью вехи M9 монорепы (§2.6): размер, резерв и журнал брали
+    комиссию от сырой цены, а фактическое списание — от цены исполнения:
+    приказ 10 бумаг по 101 ₽ проходил проверку при капитале 1020 ₽
+    (журнал: 1020), а стоил 1020,10 — капитал уходил в минус. Одна формула:
+    floor(1020 / (100 × 1,01 × 1,01)) = 9 бумаг, стоимость в журнале равна
+    фактическим деньгам приказа."""
+    row = pd.DataFrame(
+        [(100.0, 101.0, 99.0, 100.0, 10_000.0)] * 10,
+        columns=["open", "high", "low", "close", "volume"],
+        index=pd.bdate_range("2015-01-05", periods=10),
+    )
+    task = _task(
+        row,
+        entry={"op": "threshold_above", "operand": {"price": "close"},
+               "threshold": 50.0},
+        costs={"commission_bp": 100.0, "slippage_bp": 100.0},
+    )
+    task["passport"]["capital"] = 1020.0
+    result = run_task(task)
+    (trade,) = result["trades"]
+    assert trade["entry_date"] == "2015-01-07"  # сигнал b1 закрытия → вход b2
+    assert trade["quantity"] == 9
+    assert trade["entry_price"] == pytest.approx(101.0)
+    entry_order = result["orders"][0]
+    assert entry_order["status"] == "executed"
+    # журнал и фактические деньги приказа — до копейки
+    assert entry_order["cost"] == pytest.approx(9 * 101.0 * 1.01)
+    assert entry_order["cost"] <= 1020.0

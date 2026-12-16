@@ -198,7 +198,9 @@ def run_task(task_payload: dict) -> dict:
         # (engine_vector._order_size): иначе границы лотов разойдутся на
         # последнем бите float
         sizing=OrderSizing(
-            lot=lot, cost_rate=(spread_bp + commission_bp) / 10_000.0,
+            lot=lot,
+            spread_rate=spread_bp / 10_000.0,
+            commission_rate=commission_bp / 10_000.0,
         ),
         # стоп по касанию проверяет брокер — уровень считается от
         # фактической цены входа (веха M9, этап 5)

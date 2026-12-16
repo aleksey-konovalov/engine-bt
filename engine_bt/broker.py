@@ -69,21 +69,33 @@ from backtesting.backtesting import Backtest, Order, Trade, _Broker
 
 @dataclass(frozen=True)
 class OrderSizing:
-    """Параметры приказа «по бюджету»: лот паспорта и ставка издержек входа
-    (проскальзывание + комиссия) / 10000. Долю капитала приказ приносит с
+    """Параметры приказа «по бюджету»: лот паспорта, ставки проскальзывания
+    и комиссии (доли от суммы исполнения). Долю капитала приказ приносит с
     собой — она известна стратегии в день решения."""
 
     lot: int
-    cost_rate: float
+    spread_rate: float
+    commission_rate: float
+
+    @property
+    def cost_rate(self) -> float:
+        """Совокупная ставка издержек против сырой цены — для справочных
+        расчётов; база размера и резерва — `_unit_cost` (комиссия от цены
+        исполнения, дефект ревью вехи M9 монорепы)."""
+        return (1.0 + self.spread_rate) * (1.0 + self.commission_rate) - 1.0
 
 
 def size_for_budget(budget: float, price: float, lot: int,
-                    cost_rate: float) -> int:
-    """Максимум лотов, которые бюджет покупает по цене `price` с издержками
-    входа: round_lots(floor(budget / (price × (1 + cost_rate))), лот)."""
+                    spread_rate: float, commission_rate: float) -> int:
+    """Максимум лотов, которые бюджет покупает по цене `price`: делим
+    бюджет на стоимость единицы приказа — цена с проскальзыванием плюс
+    комиссия от суммы исполнения (та же база, что фактическое списание;
+    прежде комиссия бралась от сырой цены, и приказ мог пройти проверку
+    бюджета, но превысить капитал — дефект ревью вехи M9 монорепы)."""
     if budget <= 0:
         return 0
-    return max(math.floor(budget / (price * (1.0 + cost_rate))) // lot * lot, 0)
+    unit = price * (1.0 + spread_rate) * (1.0 + commission_rate)
+    return max(math.floor(budget / unit) // lot * lot, 0)
 
 
 @dataclass(frozen=True)
@@ -124,7 +136,7 @@ class BudgetBroker(_Broker):
                  dividends: DividendPlan | None = None, **kwargs) -> None:
         super().__init__(**kwargs)
         self._lot = sizing.lot
-        self._cost_rate = sizing.cost_rate
+        self._sizing = sizing
         self._stop_percent = stop_percent
         """Процент стопа от цены входа (правило `stop(p)` паспорта); None —
         стопа в паспорте нет."""
@@ -241,27 +253,31 @@ class BudgetBroker(_Broker):
         })
 
     def _reinvest(self, open_price: float) -> None:
-        """Открытие бара после ex-дня: остаток докупает максимум целых лотов
-        той же бумаги по стоимости единицы приказа входа (цена с
-        проскальзыванием + комиссия); позиции после приказов дня нет —
-        остаток уже слит в капитал. Сделка увеличивается на месте: размер и
-        средневзвешенная цена входа, от которой считает стоп. Накопленные
-        начисления закрываются одной покупкой (размер и стоимость — в записи
-        последней отсечки, у прочих нули); на лот не хватило — записи
-        закрываются с нулевым реинвестом, остаток копится."""
+        """Открытие бара после ex-дня: на ДОСТУПНЫЙ остаток (начисления
+        ex-дней строго раньше этого бара; начисление самого бара ждёт
+        следующего — соседние экс-дни, дефект ревью вехи M9 монорепы)
+        докупается максимум целых лотов той же бумаги по стоимости единицы
+        приказа входа (цена с проскальзыванием + комиссия); позиции после
+        приказов дня нет — остаток уже слит в капитал. Сделка увеличивается
+        на месте: размер и средневзвешенная цена входа, от которой считает
+        стоп. Созревшие начисления закрываются одной покупкой (размер и
+        стоимость — в записи последней отсечки, у прочих нули); на лот не
+        хватило — записи закрываются с нулевым реинвестом, остаток копится."""
         if self._dividends is None or not self._div_pending:
             return
-        if self._div_pending[0]["bar"] >= self._i:
-            return
-        if not self.trades:
+        due = [a for a in self._div_pending if a["bar"] < self._i]
+        if not due or not self.trades:
             return
         trade = self.trades[0]
         fill = self._adjusted_price(trade.size, open_price)
         unit = fill * (1.0 + self._commission_relative)
-        extra = max(int(self._div_pool // unit) // self._lot * self._lot, 0)
-        # страховка от шума float на границе лота: остаток не становится
-        # отрицательным
-        while extra > 0 and extra * unit > self._div_pool:
+        available = self._div_pool - sum(
+            a["net"] for a in self._div_pending if a["bar"] >= self._i
+        )
+        extra = max(int(available // unit) // self._lot * self._lot, 0)
+        # страховка от шума float на границе лота: доступный остаток не
+        # становится отрицательным
+        while extra > 0 and extra * unit > available:
             extra -= self._lot
         if extra:
             total = trade.size + extra
@@ -274,20 +290,32 @@ class BudgetBroker(_Broker):
             self._div_bought += fill * extra
             self._deal_reinvested += extra
         self._close_pending(today=self._today(), quantity=extra,
-                            cost=extra * unit)
+                            cost=extra * unit, due=due)
 
-    def _close_pending(self, *, today, quantity: int, cost: float) -> None:
-        last = len(self._div_pending) - 1
-        for index, accrual in enumerate(self._div_pending):
+    def _close_pending(self, *, today, quantity: int, cost: float,
+                       due: list[dict] | None = None) -> None:
+        """Созревшие начисления (`due`) закрываются записью реинвеста;
+        несозревшие остаются ждать следующего открытия. Без `due` —
+        закрываются все (конец сделки/прогона)."""
+        closing = list(self._div_pending) if due is None else due
+        last = closing[-1]
+        for accrual in closing:
             self.dividend_accruals.append({
                 "date": accrual["date"].isoformat(), "amount": accrual["amount"],
                 "quantity": accrual["quantity"], "gross": accrual["gross"],
                 "net": accrual["net"], "reinvest_date": today.isoformat(),
-                "reinvest_quantity": quantity if index == last else 0,
-                "reinvest_cost": cost if index == last else 0.0,
+                "reinvest_quantity": quantity if accrual is last else 0,
+                "reinvest_cost": cost if accrual is last else 0.0,
                 "residual": self._div_pool,
             })
-        self._div_pending.clear()
+        if due is None:
+            self._div_pending.clear()
+        else:
+            due_bars = {id(accrual) for accrual in due}
+            self._div_pending = [
+                accrual for accrual in self._div_pending
+                if id(accrual) not in due_bars
+            ]
 
     def _release_dividends(self, trade: Trade) -> None:
         """Сделка закрывается целиком: ожидающие начисления остаются в
@@ -399,7 +427,8 @@ class BudgetBroker(_Broker):
             if not isinstance(order, BudgetOrder) or order.size > 0:
                 continue
             size = size_for_budget(order.budget, open_price, self._lot,
-                                   self._cost_rate)
+                                   self._sizing.spread_rate,
+                                   self._sizing.commission_rate)
             # страховка от шума float на границе: пока стоимость по формуле
             # библиотеки не влезает в маржу — минус лот
             while size > 0 and not self._affordable(size, open_price):
@@ -482,10 +511,15 @@ class BudgetBroker(_Broker):
         return self._data.index[-1].date()
 
     def _unit_cost(self, size: int, price: float) -> float:
-        """Стоимость одной бумаги по формуле библиотеки (backtesting.py,
-        `_process_orders`): цена с учётом spread + комиссия от сырой цены."""
-        return self._adjusted_price(size, price) \
-            + self._commission(size, price) / abs(size)
+        """Стоимость одной бумаги приказа: цена исполнения (с проскальзыванием)
+        плюс комиссия от суммы исполнения — та же база, что фактическое
+        списание `_open_trade` (комиссия входа библиотека берёт от
+        скорректированной цены). Прежде проверка резерва и журнал брали
+        комиссию от сырой цены (формула маржи backtesting.py), и приказ мог
+        пройти проверку, но превысить капитал — дефект ревью вехи M9
+        монорепы; сверка с векторной половиной (`engine_vector._order_cost`)
+        ловит расхождение."""
+        return self._adjusted_price(size, price) * (1.0 + self._commission_relative)
 
     def _affordable(self, size: int, price: float) -> bool:
         """Помещается ли приказ в маржу — то же условие, по которому

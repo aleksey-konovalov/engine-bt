@@ -146,11 +146,13 @@ def buyhold_with_dividends(capital: float, opens: list[float],
     """«Купить и держать» с дивидендами (веха M9 монорепы, этап 8) — те же
     условия, что у стратегии: вход в первый день на максимум лотов с
     издержками, позиции с предыдущего бара в ex-день начисляется
-    `сумма × количество × (1 − ставка налога)`, остаток реинвестируется
-    целыми лотами на открытии следующего бара по стоимости единицы приказа
-    входа, условный выход по последнему закрытию. amounts — события периода
-    (день свечи → сумма на акцию до налога). Без событий — та же кривая,
-    что `buyhold_return`."""
+    `сумма × количество × (1 − ставка налога)` — ДО докупки: покупка на
+    открытии права на дивиденд этого дня не имеет (соседние экс-дни,
+    дефект ревью вехи M9), остаток реинвестируется целыми лотами на
+    открытии следующего бара — тратя только начисления строго раньше этого
+    открытия, по стоимости единицы приказа входа, условный выход по
+    последнему закрытию. amounts — события периода (день свечи → сумма на
+    акцию до налога). Без событий — та же кривая, что `buyhold_return`."""
     first_open = opens[0]
     if first_open <= 0 or capital <= 0:
         return 0.0
@@ -160,21 +162,28 @@ def buyhold_with_dividends(capital: float, opens: list[float],
         return 0.0
     cash = capital - qty * fill - qty * fill * commission
     pool = 0.0
-    pending = False
+    pending: list[tuple[date, float]] = []
     for position, day in enumerate(days):
-        if pending:
-            # реинвест на открытии этого бара — ex-день был раньше
+        if position > 0 and day in amounts:
+            # начисление — до докупки: право у позиции с предыдущего бара
+            net = amounts[day] * qty * (1.0 - tax_rate)
+            pool += net
+            pending.append((day, net))
+        if pending and pending[0][0] < day:
+            # реинвест на открытии этого бара — из начислений строго раньше
             unit = opens[position] * (1.0 + spread) * (1.0 + commission)
-            extra = max(int(pool // unit) // lot * lot, 0)
-            while extra > 0 and extra * unit > pool:
+            available = pool - sum(
+                net for accrual_day, net in pending if accrual_day >= day
+            )
+            extra = max(int(available // unit) // lot * lot, 0)
+            while extra > 0 and extra * unit > available:
                 extra -= lot
             pool -= extra * unit
+            pending = [
+                (accrual_day, net) for accrual_day, net in pending
+                if accrual_day >= day
+            ]
             qty += extra
-            pending = False
-        if position > 0 and day in amounts:
-            # позиция с предыдущего бара имеет право на дивиденд
-            pool += amounts[day] * qty * (1.0 - tax_rate)
-            pending = True
     exit_fill = closes[-1] * (1.0 - spread)
     end = cash + pool + qty * exit_fill - qty * exit_fill * commission
     return end / capital - 1.0

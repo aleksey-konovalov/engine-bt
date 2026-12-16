@@ -518,3 +518,62 @@ def test_warmup_event_scales_history_but_never_accrues():
     (accrual,) = res["dividends"]["accruals"]
     assert accrual["reinvest_date"] == _iso(7)
     assert accrual["residual"] == _money(386.07816)
+
+
+# --- соседние экс-дни: докупка по одной бумаге на открытии -------------------
+
+def test_adjacent_ex_days_reinvest_one_lot_per_open():
+    """Соседние экс-дни (дефект ревью вехи M9 монорепы): реинвест на
+    открытии второго экс-дня тратил начисление ТОГО ЖЕ дня (обе выплаты
+    сразу), а бенчмарк начислял второй дивиденд уже на докупленную бумагу.
+    Конвенция: начисление — позиции, удержанной с предыдущего бара;
+    на открытии тратятся только начисления строго раньше. Плоский ряд 100,
+    капитал 1000, 10 бумаг, две выплаты по 10 ₽ без издержек и налога:
+    по одной бумаге на каждом следующем открытии, финал 12 бумаг = +20 % —
+    у стратегии и байхолда."""
+    row = _row([
+        _flat(100.0),                  # b0: первый бар сигнала не даёт
+        _flat(100.0),                  # b1: сигнал входа
+        _flat(100.0),                  # b2: вход 10 бумаг по 100, деньги 0
+        _flat(100.0),                  # b3: ex-день 1 (10 ₽)
+        _flat(100.0),                  # b4: ex-день 2 (10 ₽) + докупка 1 бумаги
+        *[_flat(100.0)] * 5,           # b5: докупка 1 бумаги; b6–b9 держим
+    ])
+    task = _task(row, ENTRY_ABOVE_50, None,
+                 capital=1000.0, lot_size=1,
+                 costs={"commission_bp": 0.0, "slippage_bp": 0.0})
+    task["dividends"] = {
+        "tax_rate": 0.0,
+        "events": [
+            {"date": _iso(3), "amount": 10.0},
+            {"date": _iso(4), "amount": 10.0},
+        ],
+        "snapshot_sha256": "f" * 64,
+        "covered_from": "2014-01-01", "covered_to": "2016-12-31",
+        "notes": [],
+    }
+    res = run_task(task)
+
+    # стратегия: 10 → 11 на открытии b4 → 12 на открытии b5; выход конца
+    # периода 12 × 100 = 1200 → +20 %
+    (trade,) = res["trades"]
+    assert trade["entry_date"] == _iso(2)
+    assert trade["quantity"] == 12
+    assert trade["reinvested"] == 2
+    assert trade["dividends"] == _money(200.0)
+    assert trade["exit_date"] == _iso(9)
+    assert res["equity_curve"][-1]["equity"] == _money(1200.0)
+    assert res["metrics"]["total_return"] == _money(0.2)
+    assert res["metrics"]["buyhold_return"] == _money(0.2)
+    positions = {s["date"]: s["position"] for s in res["bar_signals"]}
+    assert [positions[_iso(bar)] for bar in (3, 4, 5, 9)] == [10, 11, 12, 0]
+
+    # начисления: право у позиции с предыдущего бара (по 10 бумаг оба раза),
+    # реинвесты — по одному на следующем открытии, второй ждёт b5
+    first, second = res["dividends"]["accruals"]
+    assert (first["date"], first["quantity"]) == (_iso(3), 10)
+    assert (first["reinvest_date"], first["reinvest_quantity"]) == (_iso(4), 1)
+    assert first["residual"] == _money(100.0)
+    assert (second["date"], second["quantity"]) == (_iso(4), 10)
+    assert (second["reinvest_date"], second["reinvest_quantity"]) == (_iso(5), 1)
+    assert second["residual"] == _money(0.0)
