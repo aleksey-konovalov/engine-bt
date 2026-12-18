@@ -198,7 +198,7 @@ def run_task(task_payload: dict) -> dict:
         # (engine_vector._order_size): иначе границы лотов разойдутся на
         # последнем бите float
         sizing=OrderSizing(
-            lot=lot,
+            lot=lot, lots=task.lot_sizes,
             spread_rate=spread_bp / 10_000.0,
             commission_rate=commission_bp / 10_000.0,
         ),
@@ -357,15 +357,15 @@ def run_task(task_payload: dict) -> dict:
     # с дивидендами — те же начисление и реинвест, что у стратегии
     first_open = float(period_frame["Open"].iloc[0])
     last_close = float(period_frame["Close"].iloc[-1])
-    if plan is None:
+    if plan is None and task.lot_sizes is None:
         buyhold = bh_return(capital, first_open, last_close, lot, spread, commission)
     else:
         buyhold = bh_with_dividends(
             capital, period_frame["Open"].tolist(), period_frame["Close"].tolist(),
             [ts.date() for ts in period_frame.index], lot, spread, commission,
             {frame.index[bar].date(): amount for bar, amount in plan.amounts.items()
-             if frame.index[bar] >= trade_from},
-            plan.tax_rate,
+             if frame.index[bar] >= trade_from} if plan else {},
+            plan.tax_rate if plan else 0.0, lots=task.lot_sizes,
         )
     metrics = compute_all(
         equity_curve=[(date.fromisoformat(point["date"]), point["equity"])
