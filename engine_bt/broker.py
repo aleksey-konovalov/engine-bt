@@ -66,6 +66,8 @@ from functools import partial
 
 from backtesting.backtesting import Backtest, Order, Trade, _Broker
 
+from engine_bt.models import TaskRejected
+
 
 @dataclass(frozen=True)
 class OrderSizing:
@@ -76,6 +78,7 @@ class OrderSizing:
     lot: int
     spread_rate: float
     commission_rate: float
+    lots: dict[str, int] | None = None
 
     @property
     def cost_rate(self) -> float:
@@ -114,7 +117,7 @@ class BudgetOrder(Order):
 
     _size: float = 0.0
 
-    def __init__(self, broker: BudgetBroker, budget: float) -> None:
+    def __init__(self, broker: BudgetBroker, budget: float | None) -> None:
         super().__init__(broker, 1.0)  # сторона — покупка; размер до открытия неизвестен
         self.budget = budget
 
@@ -137,6 +140,7 @@ class BudgetBroker(_Broker):
         super().__init__(**kwargs)
         self._lot = sizing.lot
         self._sizing = sizing
+        self.variable_lot = bool(sizing.lots and len(set(sizing.lots.values())) > 1)
         self._stop_percent = stop_percent
         """Процент стопа от цены входа (правило `stop(p)` паспорта); None —
         стопа в паспорте нет."""
@@ -198,7 +202,7 @@ class BudgetBroker(_Broker):
         """Стратегия подала выход (`position.close()`) по сигналу этого дня."""
         self._exit_signal_date = signal_date.isoformat()
 
-    def _enqueue_budget_order(self, budget: float) -> BudgetOrder:
+    def _enqueue_budget_order(self, budget: float | None) -> BudgetOrder:
         """Как библиотечный `new_order` для самостоятельного рыночного
         приказа: при exclusive_orders новый приказ снимает прочие
         неконтингентные и закрывает открытые сделки."""
@@ -214,7 +218,23 @@ class BudgetBroker(_Broker):
 
     # --- исполнение ---------------------------------------------------------
 
+    @property
+    def current_lot(self) -> int:
+        return self._lot
+
     def _process_orders(self) -> None:
+        if self._sizing.lots:
+            day = self._today().isoformat()
+            # У прогрева нет лотов и нет позиций. Все даты периода проверены моделью.
+            if day in self._sizing.lots:
+                self._lot = self._sizing.lots[day]
+                for trade in self.trades:
+                    rest = int(trade.size) % self._lot
+                    if rest:
+                        raise TaskRejected(
+                            f"{day}: позиция {trade.size}, лот {self._lot}, "
+                            f"непродаваемый остаток {rest}"
+                        )
         open_price = float(self._data._current_value("Open"))
         self._accrue_dividend()
         self._resolve_budget_orders(open_price)
@@ -426,19 +446,22 @@ class BudgetBroker(_Broker):
         for order in list(self.orders):
             if not isinstance(order, BudgetOrder) or order.size > 0:
                 continue
-            size = size_for_budget(order.budget, open_price, self._lot,
-                                   self._sizing.spread_rate,
-                                   self._sizing.commission_rate)
-            # страховка от шума float на границе: пока стоимость по формуле
-            # библиотеки не влезает в маржу — минус лот
-            while size > 0 and not self._affordable(size, open_price):
-                size -= self._lot
+            if order.budget is None:
+                # Штучный приказ округляется один раз, на открытии исполнения.
+                size = order.intent["planned_quantity"] // self._lot * self._lot
+            else:
+                size = size_for_budget(order.budget, open_price, self._lot,
+                                       self._sizing.spread_rate,
+                                       self._sizing.commission_rate)
+                while size > 0 and not self._affordable(size, open_price):
+                    size -= self._lot
             if size == 0:
                 self.orders.remove(order)
                 self.journal.append({
                     "kind": "entry", "side": "buy",
                     "exec_date": self._today().isoformat(),
-                    "status": "cancelled", "reason": "budget_below_lot",
+                    "status": "cancelled",
+                    "reason": "size_below_lot" if order.budget is None else "budget_below_lot",
                     "quantity": 0, "price": None, "open_price": open_price,
                     "cost": self._unit_cost(self._lot, open_price) * self._lot,
                     **order.intent,

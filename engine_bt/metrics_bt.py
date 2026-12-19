@@ -14,6 +14,8 @@ import itertools
 import math
 from datetime import date
 
+from engine_bt.models import TaskRejected
+
 ANNUALIZATION_DAYS = 252
 
 
@@ -142,6 +144,7 @@ def buyhold_with_dividends(capital: float, opens: list[float],
                            closes: list[float], days: list[date], lot: int,
                            spread: float, commission: float,
                            amounts: dict[date, float], tax_rate: float,
+                           lots: dict[str, int] | None = None,
                            ) -> float:
     """«Купить и держать» с дивидендами (веха M9 монорепы, этап 8) — те же
     условия, что у стратегии: вход в первый день на максимум лотов с
@@ -153,6 +156,8 @@ def buyhold_with_dividends(capital: float, opens: list[float],
     открытия, по стоимости единицы приказа входа, условный выход по
     последнему закрытию. amounts — события периода (день свечи → сумма на
     акцию до налога). Без событий — та же кривая, что `buyhold_return`."""
+    if lots:
+        lot = lots[days[0].isoformat()]
     first_open = opens[0]
     if first_open <= 0 or capital <= 0:
         return 0.0
@@ -164,6 +169,12 @@ def buyhold_with_dividends(capital: float, opens: list[float],
     pool = 0.0
     pending: list[tuple[date, float]] = []
     for position, day in enumerate(days):
+        if lots:
+            lot = lots[day.isoformat()]
+            if qty % lot:
+                raise TaskRejected(
+                    f"{day}: купить и держать, лот {lot}, непродаваемый остаток {qty % lot}"
+                )
         if position > 0 and day in amounts:
             # начисление — до докупки: право у позиции с предыдущего бара
             net = amounts[day] * qty * (1.0 - tax_rate)

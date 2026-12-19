@@ -242,8 +242,6 @@ def compile_strategy(passport: dict[str, Any],
             costs = passport["costs"]
             self._spread_rate = costs["slippage_bp"] / 10_000.0
             self._commission_rate = costs["commission_bp"] / 10_000.0
-            lot = int(passport.get("lot_size", 1))
-            self._lot = max(lot, 1)
 
         def _place_entry(self) -> None:
             """Приказ входа по закрытию текущего (сигнального) бара — через
@@ -267,12 +265,13 @@ def compile_strategy(passport: dict[str, Any],
                     signal_date=day, ref_close=close, cash=cash,
                     size=None, budget=budget,
                     planned=size_for_budget(
-                        budget, close, self._lot,
+                        budget, close, broker.current_lot,
                         self._spread_rate, self._commission_rate,
                     ),
                 )
                 return
-            size = max((self._shares // self._lot) * self._lot, 0)
+            lot = broker.current_lot
+            size = None if broker.variable_lot else self._shares // lot * lot
             # справочный размер дня решения — число бумаг паспорта, без
             # округления к лотам
             broker.place_entry(
