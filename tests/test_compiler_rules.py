@@ -810,3 +810,54 @@ def test_stop_gap_through_level_exits_at_open():
         "stop_touch", 782, pytest.approx(85.0),
     )
     assert stop["signal_date"] == stop["exec_date"] == trade["exit_date"]
+
+
+def _changing_lots(sizes, **overrides):
+    frame = pd.DataFrame(
+        {k: [100.0] * len(sizes) for k in ("open", "high", "low", "close", "volume")},
+        index=pd.bdate_range("2015-03-02", periods=len(sizes)),
+    )
+    task = _task(
+        frame, {"op": "threshold_above", "operand": {"price": "close"}, "threshold": 50},
+        capital=1500.0, lot_size=sizes[-1], **overrides,
+    )
+    task["lot_sizes"] = dict(zip(task["candles"]["dates"], sizes, strict=True))
+    return task
+
+
+def test_dated_entry():
+    result = run_task(_changing_lots([10, 10, 1, 1, 1]))
+    assert result["orders"][0]["planned_quantity"] == 10
+    assert result["trades"][0]["quantity"] == 15
+    small = run_task(_changing_lots([10, 10, 1, 1, 1], position={"mode": "shares", "shares": 5}))
+    assert small["trades"][0]["quantity"] == 5
+
+
+def test_dated_reinvest():
+    task = _changing_lots([10, 10, 10, 10, 1])
+    task["dividends"] = {"tax_rate": 0, "events": [{"date": "2015-03-05", "amount": 15}]}
+    result = run_task(task)
+    assert result["trades"][0]["quantity"] == 11
+    assert result["trades"][0]["reinvested"] == 1
+    assert result["metrics"]["buyhold_return"] == pytest.approx(0.1)
+
+
+def test_dated_odd_lot_refuses():
+    with pytest.raises(TaskRejected, match="2015-03-05.*остаток 5"):
+        run_task(_changing_lots([1, 1, 1, 10, 10]))
+
+
+@pytest.mark.parametrize("error", ["missing", "invalid", "end", "extra"])
+def test_dated_lot_validation(error):
+    task = _changing_lots([10, 10, 1, 1, 1])
+    lots = task["lot_sizes"]
+    if error == "missing":
+        del lots["2015-03-02"]
+    elif error == "invalid":
+        lots["2015-03-02"] = True
+    elif error == "end":
+        lots["2015-03-06"] = 10
+    else:
+        lots["2015-03-07"] = 1
+    with pytest.raises(TaskRejected, match="lot_sizes"):
+        run_task(task)

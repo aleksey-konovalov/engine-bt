@@ -212,6 +212,25 @@ class BacktestTask(BaseModel):
     warmup: WarmupCandleData | None = None
     key_rate: list[KeyRateDay]
     dividends: DividendBlock | None = None
+    lot_sizes: dict[str, int] | None = None
+
+    @field_validator("lot_sizes", mode="before")
+    @classmethod
+    def _positive_lots(cls, raw):
+        if not isinstance(raw, dict) or any(type(v) is not int or v < 1 for v in raw.values()):
+            raise TaskRejected("lot_sizes: ожидаются положительные целые лоты")
+        return raw
+
+    @model_validator(mode="after")
+    def _check_lots(self) -> BacktestTask:
+        sizes = self.lot_sizes
+        if sizes is not None and (
+            set(sizes) != set(self.candles.dates)
+            or all(v is None or math.isnan(v) for v in self.candles.volume)
+            or sizes[self.candles.dates[-1]] != self.passport.get("lot_size", 1)
+        ):
+            raise TaskRejected("lot_sizes: даты или конечный лот расходятся с задачей")
+        return self
 
     @field_validator("calendar", mode="before")
     @classmethod
