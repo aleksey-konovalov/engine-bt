@@ -192,7 +192,11 @@ def run_task(task_payload: dict) -> dict:
 
     bt = BudgetBacktest(
         frame, strategy_class, cash=capital, commission=commission,
-        spread=spread, margin=1.0, trade_on_close=False, hedging=False,
+        # плечо паспорта (веха M11, решение Д2): margin = 1/leverage —
+        # библиотечная проверка маржи ослабляется тем же множителем, что
+        # и проверка средств векторной половины; плата за заём — в брокере
+        spread=spread, margin=1.0 / float(passport.get("leverage", 1.0)),
+        trade_on_close=False, hedging=False,
         exclusive_orders=True, finalize_trades=False,
         # ставка издержек входа — то же выражение, что в векторной половине
         # (engine_vector._order_size): иначе границы лотов разойдутся на
@@ -207,13 +211,16 @@ def run_task(task_payload: dict) -> dict:
         stop_percent=stop_percent,
         # начисление и реинвест дивидендов — в брокере (этап 8)
         dividends=plan,
+        # база ставки платы за заём (веха M11, решение Д3)
+        key_rate={point.date: point.annual_rate_pct for point in task.key_rate},
     )
     stats = bt.run()
     strategy = stats["_strategy"]
     broker = strategy._broker
     # начисления позиции, открытой на последнем баре, не имеют бара для
-    # реинвеста — закрываются как есть; счётчики сделки — в итоги прогона
-    open_net, open_reinvested = broker.settle_open_dividends()
+    # реинвеста — закрываются как есть; счётчики сделки (нетто дивидендов,
+    # плата за заём, реинвест — веха M11) — в итоги прогона
+    open_net, open_borrow, open_reinvested = broker.settle_open_dividends()
     deals = {deal["exit_bar"]: deal for deal in broker.dividend_deals}
 
     # кривая и сигналы — только период: бары прогрева уходят из результата
@@ -234,8 +241,11 @@ def run_task(task_payload: dict) -> dict:
     for row in stats["_trades"].itertuples():
         deal = deals.get(int(row.ExitBar))
         # библиотечный PnL уже несёт базу докупленных бумаг (средневзвешенная
-        # цена, пересчитанная комиссия входа) — нетто-дивиденды сделки сверху
-        net = deal["net"] if deal else 0.0
+        # цена, пересчитанная комиссия входа) — нетто-дивиденды сделки
+        # сверху, плата за заём вычитается (веха M11; плата уже списана
+        # из cash, в библиотечном PnL её нет)
+        deal_net = deal["net"] if deal else 0.0
+        deal_borrow = deal["borrow"] if deal else 0.0
         trades.append(Trade(
             entry_date=row.EntryTime.date().isoformat(),
             entry_price=float(row.EntryPrice),
@@ -243,8 +253,9 @@ def run_task(task_payload: dict) -> dict:
             exit_price=float(row.ExitPrice),
             quantity=int(abs(row.Size)),
             commission=float(row.Commission),
-            pnl=float(row.PnL) + net,
-            dividends=net,
+            pnl=float(row.PnL) + deal_net - deal_borrow,
+            dividends=deal_net,
+            borrow_fees=deal_borrow,
             reinvested=deal["reinvested"] if deal else 0,
             exit_on_ex_date=deal["exit_on_ex_date"] if deal else False,
         ))
@@ -254,14 +265,15 @@ def run_task(task_payload: dict) -> dict:
     open_trades = strategy.trades  # открытая позиция в таблицу _trades не попадает
     if open_trades:
         # Правило 6 конвенций: выход по последнему закрытию как всякая
-        # продажа — с симметричным проскальзыванием и комиссией выхода;
-        # pnl и итоговая точка кривой — как в векторной половине
+        # продажа — с симметричным проскальзыванием и комиссией выхода
+        # (шорт откупает — исполнение дороже закрытия, веха M11); pnl и
+        # итоговая точка кривой — как в векторной половине
         # (engine_vector, _close_position): pnl = (выход − вход)·размер −
         # обе комиссии. Инструмент один, exclusive_orders — открытая сделка
         # не больше одной.
         trade = open_trades[0]
         quantity = int(abs(trade.size))
-        exit_price = last_close * (1.0 - spread)
+        exit_price = last_close * (1.0 - spread if trade.size > 0 else 1.0 + spread)
         amount_out = exit_price * quantity
         fee_out = commission * amount_out
         fee_in = commission * float(trade.entry_price) * quantity
@@ -269,8 +281,9 @@ def run_task(task_payload: dict) -> dict:
             (exit_price - float(trade.entry_price)) * float(trade.size)
             - fee_out - fee_in
             # цена входа здесь средневзвешенная (с реинвестом): база
-            # докупленных бумаг уже вычтена — нетто-дивиденды сделки сверху
-            + open_net
+            # докупленных бумаг уже вычтена — нетто-дивиденды сделки сверху,
+            # плата за заём вычитается (веха M11)
+            + open_net - open_borrow
         )
         trades.append(Trade(
             entry_date=trade.entry_time.date().isoformat(),
@@ -281,6 +294,7 @@ def run_task(task_payload: dict) -> dict:
             commission=fee_in + fee_out,
             pnl=pnl,
             dividends=open_net,
+            borrow_fees=open_borrow,
             reinvested=open_reinvested,
         ))
         exit_fee = fee_out
@@ -294,9 +308,13 @@ def run_task(task_payload: dict) -> dict:
     ]
     if exit_fee or exit_mark_loss:
         # финальная точка — после закрытия позиции: отметка по закрытию
-        # минус проскальзывание продажи и комиссия выхода (векторная
-        # половина: equity = cash)
-        equity_curve[-1]["equity"] -= exit_fee + exit_mark_loss
+        # минус комиссия выхода и знаковая поправка проскальзывания выхода
+        # (у лонга продажа дешевле закрытия — минус; у шорта откуп дороже
+        # закрытия — плюс, веха M11); векторная половина: equity = cash
+        mark_correction = (
+            -exit_mark_loss if trade.size > 0 else exit_mark_loss
+        )
+        equity_curve[-1]["equity"] += mark_correction - exit_fee
     bar_signals = [
         {
             "date": ts.date().isoformat(),
@@ -319,7 +337,9 @@ def run_task(task_payload: dict) -> dict:
     broker.expire_pending()
     if open_trades:
         broker.journal.append({
-            "kind": "exit", "side": "sell",
+            "kind": "exit",
+            # сторона выхода: лонг продаёт, шорт откупает (веха M11)
+            "side": "sell" if trade.size > 0 else "buy",
             "signal_date": equity.index[-1].date().isoformat(),
             "exec_date": equity.index[-1].date().isoformat(),
             "status": "executed", "reason": "period_end",

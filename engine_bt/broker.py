@@ -66,7 +66,17 @@ from functools import partial
 
 from backtesting.backtesting import Backtest, Order, Trade, _Broker
 
+from engine_bt.conventions import borrow_fee, stop_fill_raw, stop_level, stop_touched
 from engine_bt.models import TaskRejected
+
+
+def _order_side_label(order_or_side: BudgetOrder | Order | float) -> str:
+    """Сторона приказа для журнала: лонг покупает, шорт продаёт (веха M11)."""
+    size = (
+        order_or_side.size
+        if hasattr(order_or_side, "size") else order_or_side
+    )
+    return "buy" if size >= 0 else "sell"
 
 
 @dataclass(frozen=True)
@@ -111,14 +121,16 @@ class DividendPlan:
 
 
 class BudgetOrder(Order):
-    """Рыночный приказ входа «купить по бюджету»: размер становится известен
-    только на открытии целевого дня — его назначает брокер перед
-    исполнением (`BudgetBroker._resolve_budget_orders`)."""
+    """Рыночный приказ входа «купить/продать по бюджету»: размер становится
+    известен только на открытии целевого дня — его назначает брокер перед
+    исполнением (`BudgetBroker._resolve_budget_orders`). Сторона приказа —
+    направление входа стратегии: лонг покупает, шорт продаёт (веха M11)."""
 
     _size: float = 0.0
 
-    def __init__(self, broker: BudgetBroker, budget: float | None) -> None:
-        super().__init__(broker, 1.0)  # сторона — покупка; размер до открытия неизвестен
+    def __init__(self, broker: BudgetBroker, budget: float | None,
+                 side: float = 1.0) -> None:
+        super().__init__(broker, side)  # знак — сторона; размер до открытия неизвестен
         self.budget = budget
 
     @property
@@ -132,11 +144,15 @@ class BudgetOrder(Order):
 
 class BudgetBroker(_Broker):
     """Брокер библиотеки с приказом «по бюджету» и журналом приказов.
-    Строится `BudgetBacktest`; стратегия подаёт вход через `place_entry`."""
+    Строится `BudgetBacktest`; стратегия подаёт вход через `place_entry`.
+    С вехи M11 монорепы ведёт плату за заём и шорт (решения Д1–Д11 в
+    decisions.md вехи M11 монорепы): шорт — продажа без позиции, стоп
+    зеркальный, плата за заём на закрытии дня, маржин-коллы отключены."""
 
     def __init__(self, *, sizing: OrderSizing,
                  stop_percent: float | None = None,
-                 dividends: DividendPlan | None = None, **kwargs) -> None:
+                 dividends: DividendPlan | None = None,
+                 key_rate: dict[date, float] | None = None, **kwargs) -> None:
         super().__init__(**kwargs)
         self._lot = sizing.lot
         self._sizing = sizing
@@ -146,11 +162,27 @@ class BudgetBroker(_Broker):
         стопа в паспорте нет."""
         self._dividends = dividends
         """План дивидендов задачи; None — дивиденды отключены."""
+        self._key_rate = key_rate or {}
+        """Ряд ключевой ставки ЦБ (дата → годовые проценты): база ставки
+        платы за заём (решение Д3, веха M11)."""
+        self._borrow_last_day: date | None = None
+        """Последний день начисления платы за заём текущей сделки:
+        календарные дни считаются между барами с ценой."""
+        self._loan = 0.0
+        """Денежный заём лонга с плечом (веха M11, решение Д3): стоимость
+        покупки сверх собственных средств на входе; фиксирован при открытии
+        сделки и растёт только начисленной платой за заём — эквивалент
+        отрицательного cash векторной половины (библиотека cash не
+        одалживает: списывает комиссию, а стоимость позиции держит в
+        сделке). У шорта долг — стоимость бумаг по mark, не здесь."""
+        self._deal_borrow = 0.0
+        """Плата за заём текущей сделки — уходит в её запись (нетто)."""
         self.dividend_accruals: list[dict] = []
         """Закрытые записи начислений — форма DividendAccrual контракта."""
         self.dividend_deals: list[dict] = []
         """Сделки с дивидендами: бар входа, нетто, реинвест, признак стопа в
-        ex-день — обёртка дополняет ими библиотечную таблицу сделок."""
+        ex-день — обёртка дополняет ими библиотечную таблицу сделок.
+        У шорта `net` — выплаченный дивиденд со знаком минус."""
         self.dividend_total_net = 0.0
         self.dividend_total_reinvested = 0
         self.dividend_delta_by_bar: dict[int, float] = {}
@@ -174,25 +206,28 @@ class BudgetBroker(_Broker):
 
     def place_entry(self, *, signal_date: date, ref_close: float, cash: float,
                     size: int | None, budget: float | None,
-                    planned: int) -> Order | None:
+                    planned: int, side: str = "long") -> Order | None:
         """Приказ входа, поданный по закрытию бара сигнала. `size=None` —
         процентный режим: приказ «по бюджету», размер вычислит брокер на
-        открытии; иначе явный размер (штучный режим). Размер меньше лота —
-        приказ не подаётся, отмена пишется в журнал сразу."""
+        открытии; иначе явный размер (штучный режим, у шорта со знаком
+        минус). Размер меньше лота — приказ не подаётся, отмена пишется
+        в журнал сразу."""
         context = {
             "signal_date": signal_date.isoformat(), "ref_close": ref_close,
             "cash": cash, "budget": budget, "planned_quantity": planned,
         }
+        order_side = 1.0 if side == "long" else -1.0
         if size is not None and size <= 0:
             self.journal.append({
-                "kind": "entry", "side": "buy", "exec_date": None,
+                "kind": "entry", "side": "buy" if side == "long" else "sell",
+                "exec_date": None,
                 "status": "cancelled", "reason": "size_below_lot",
                 "quantity": 0, "price": None, "open_price": None, "cost": None,
                 **context,
             })
             return None
         order = (
-            self._enqueue_budget_order(budget)
+            self._enqueue_budget_order(budget, order_side)
             if size is None else super().new_order(size)
         )
         order.intent = context  # type: ignore[attr-defined]
@@ -202,11 +237,12 @@ class BudgetBroker(_Broker):
         """Стратегия подала выход (`position.close()`) по сигналу этого дня."""
         self._exit_signal_date = signal_date.isoformat()
 
-    def _enqueue_budget_order(self, budget: float | None) -> BudgetOrder:
+    def _enqueue_budget_order(self, budget: float | None,
+                              side: float = 1.0) -> BudgetOrder:
         """Как библиотечный `new_order` для самостоятельного рыночного
         приказа: при exclusive_orders новый приказ снимает прочие
         неконтингентные и закрывает открытые сделки."""
-        order = BudgetOrder(self, budget)
+        order = BudgetOrder(self, budget, side)
         if self._exclusive_orders:
             for other in self.orders:
                 if not other.is_contingent:
@@ -222,6 +258,75 @@ class BudgetBroker(_Broker):
     def current_lot(self) -> int:
         return self._lot
 
+    def next(self) -> None:
+        """Шаг бара (переопределение библиотечного `Broker.next`, веха M11):
+        то же исполнение приказов на открытии и запись equity, но (1) плата
+        за заём начисляется по закрытию бара и (2) ликвидация при
+        equity ≤ 0 отключена — маржин-коллы не моделируются (решение Д4
+        в decisions.md вехи M11), капитал может уйти в минус и прогон
+        продолжается по тем же формулам."""
+        self.__dict__.pop(
+            type(self)._position_unrealized_pl.func.__name__, None,
+        )
+        i = self._i = len(self._data) - 1
+        self._process_orders()
+        self._accrue_borrow_fee()
+        self._equity[i] = self.equity
+
+    def _accrue_borrow_fee(self) -> None:
+        """Плата за заём по закрытию бара (решение Д3, веха M11): шорт —
+        на полную стоимость позиции, лонг с плечом — на денежный заём
+        (`_loan`, эквивалент отрицательного cash векторной половины);
+        ставка = ключевая ставка дня + спред брокера, за календарные дни
+        с предыдущего бара начисления. Списывается из cash (кривая
+        капитала видит плату) и копится на сделку — обёртка дополнит ей
+        PnL; плата увеличивает заём — проценты на проценты, как в
+        векторной половине."""
+        if not self.trades:
+            self._deal_borrow = 0.0
+            self._borrow_last_day = None
+            self._loan = 0.0
+            return
+        trade = self.trades[0]
+        mark = float(self._data._current_value("Close"))
+        debt = (
+            abs(int(trade.size)) * mark if trade.size < 0 else self._loan
+        )
+        if debt <= 0:
+            return
+        day = self._today()
+        days = 1 if self._borrow_last_day is None \
+            else (day - self._borrow_last_day).days
+        try:
+            rate_pct = self._key_rate[day]
+        except KeyError as exc:
+            raise TaskRejected(
+                f"ряд ключевой ставки не покрывает день {day.isoformat()} "
+                f"(плата за заём, веха M11)"
+            ) from exc
+        fee = borrow_fee(debt, rate_pct, days)
+        self._cash -= fee
+        self._deal_borrow += fee
+        self._loan += fee if trade.size > 0 else 0.0
+        self._borrow_last_day = day
+
+    def _open_trade(self, price: float, size: int,
+                    sl: float | None, tp: float | None,
+                    time_index: int, tag: object) -> None:
+        """Открытие сделки (переопределение библиотечного): у лонга с
+        плечом фиксируется денежный заём — стоимость покупки сверх
+        собственных средств брокера на момент входа (веха M11); у шорта
+        долг считается от стоимости бумаг, заёма денег нет."""
+        cash_before = self._cash
+        super()._open_trade(price, size, sl, tp, time_index, tag)
+        if size > 0:
+            cost = price * abs(size)
+            fee = cost * self._commission_relative
+            self._loan = max(0.0, cost + fee - cash_before)
+        else:
+            self._loan = 0.0
+        self._borrow_last_day = None
+
     def _process_orders(self) -> None:
         if self._sizing.lots:
             day = self._today().isoformat()
@@ -229,7 +334,7 @@ class BudgetBroker(_Broker):
             if day in self._sizing.lots:
                 self._lot = self._sizing.lots[day]
                 for trade in self.trades:
-                    rest = int(trade.size) % self._lot
+                    rest = abs(int(trade.size)) % self._lot
                     if rest:
                         raise TaskRejected(
                             f"{day}: позиция {trade.size}, лот {self._lot}, "
@@ -256,13 +361,21 @@ class BudgetBroker(_Broker):
     def _accrue_dividend(self) -> None:
         """ex-день (веха M9 монорепы, этап 8): до исполнения приказов
         открытия сделка, открытая раньше этого бара, получает
-        `сумма × размер × (1 − ставка налога)` в остаток."""
+        `сумма × размер × (1 − ставка налога)` в остаток. Шорт (веха M11,
+        решение Д5) дивиденд ПЛАТИТ: gross списывается из cash целиком
+        (налогового вычета нет), в записи сделки — со знаком минус;
+        остаток и реинвест — механика лонга, у шорта не заводятся."""
         if self._dividends is None:
             return
         amount = self._dividends.amounts.get(self._i)
         if amount is None or not self.trades:
             return
         quantity = int(self.trades[0].size)
+        if quantity < 0:
+            paid = amount * (-quantity)
+            self._cash -= paid
+            self._deal_net -= paid
+            return
         gross = amount * quantity
         net = gross * (1.0 - self._dividends.tax_rate)
         self._div_pool += net
@@ -340,32 +453,41 @@ class BudgetBroker(_Broker):
     def _release_dividends(self, trade: Trade) -> None:
         """Сделка закрывается целиком: ожидающие начисления остаются в
         остатке как есть, остаток уходит в капитал библиотеки, запись
-        сделки с дивидендами — для таблицы сделок обёртки."""
-        if self._dividends is None:
-            return
+        сделки с дивидендами и платой за заём — для таблицы сделок
+        обёртки. Плата за заём (веха M11) уже списана из cash, в PnL
+        библиотеки её нет — обёртка вычитает её из PnL отдельно от
+        нетто-дивидендов."""
         self._settle_pending()
         self._cash += self.dividend_delta
         self.dividend_total_net += self._deal_net
         self.dividend_total_reinvested += self._deal_reinvested
         self.dividend_deals.append({
             "entry_bar": trade.entry_bar, "exit_bar": self._i,
-            "net": self._deal_net, "reinvested": self._deal_reinvested,
+            "net": self._deal_net, "borrow": self._deal_borrow,
+            "reinvested": self._deal_reinvested,
             "exit_on_ex_date": False,
         })
         self._div_pool = 0.0
         self._div_bought = 0.0
         self._deal_net = 0.0
         self._deal_reinvested = 0
+        self._deal_borrow = 0.0
+        self._borrow_last_day = None
+        self._loan = 0.0
 
-    def settle_open_dividends(self) -> tuple[float, int]:
+    def settle_open_dividends(self) -> tuple[float, float, int]:
         """После прогона: позиция, открытая на последнем баре, закрывается
         обёрткой по правилу конца периода — минуя брокера. Начисления ex-дня
         последнего бара (бара для реинвеста не было) закрываются как есть.
-        Возвращает нетто-дивиденды и размер реинвеста этой сделки."""
-        if self._dividends is None:
-            return 0.0, 0
+        Возвращает (нетто-дивиденды, плата за заём, реинвест) открытой
+        сделки: обёртка прибавляет дивиденды и вычитает плату из PnL
+        (плата уже списана из cash, веха M11)."""
         self._settle_pending()
-        return self._deal_net, self._deal_reinvested
+        result = (self._deal_net, self._deal_borrow, self._deal_reinvested)
+        self._deal_net = 0.0
+        self._deal_borrow = 0.0
+        self._borrow_last_day = None
+        return result
 
     def _settle_pending(self) -> None:
         """Начисления, не дождавшиеся реинвеста, — в закрытые записи как
@@ -400,9 +522,11 @@ class BudgetBroker(_Broker):
     def _process_stop_touch(self, open_price: float) -> None:
         """Стоп по касанию после исполнения приказов открытия (решение
         владельца 2026-12-14, веха M9, этап 5): у каждой открытой сделки
-        уровень = цена входа × (1 − percent/100); минимум свечи коснулся
-        уровня — выход в этот же бар по уровню, а если открытие уже ниже
-        уровня (гэп через стоп) — по открытию. Сделка, открытая на открытии
+        уровень от цены входа — лонг `× (1 − percent/100)`, шорт
+        `× (1 + percent/100)` (веха M11, решение Д7); экстремум против
+        позиции (лонг — минимум, шорт — максимум) коснулся уровня — выход
+        в этот же бар по уровню, а если открытие уже за уровнем (гэп
+        через стоп) — по открытию. Сделка, открытая на открытии
         этого же бара, тоже проверяется: робот ставит стоп сразу после
         покупки. Выход идёт через `_reduce_trade` тем же путём, что выход
         по правилу, — с симметричным спредом; запись журнала — с причиной
@@ -410,12 +534,14 @@ class BudgetBroker(_Broker):
         if self._stop_percent is None:
             return
         low = float(self._data._current_value("Low"))
+        high = float(self._data._current_value("High"))
         for trade in list(self.trades):
-            level = trade.entry_price * (1.0 - self._stop_percent / 100.0)
-            if low > level:
+            side = "long" if trade.size > 0 else "short"
+            level = stop_level(trade.entry_price, self._stop_percent, side)
+            if not stop_touched(side, high, low, level):
                 continue
-            raw = min(level, open_price)
-            quantity = int(trade.size)
+            raw = stop_fill_raw(side, level, open_price)
+            quantity = abs(int(trade.size))
             self._reduce_trade(trade, raw, -trade.size, self._i)
             on_ex_date = (
                 self._dividends is not None and self.dividend_deals
@@ -429,7 +555,9 @@ class BudgetBroker(_Broker):
             self.stop_touch_bar = self._i
             today = self._today().isoformat()
             self.journal.append({
-                "kind": "exit", "side": "sell", "exec_date": today,
+                "kind": "exit",
+                "side": "sell" if side == "long" else "buy",
+                "exec_date": today,
                 "signal_date": today, "status": "executed",
                 "reason": "stop_touch", "quantity": quantity,
                 "price": float(trade.exit_price),
@@ -441,24 +569,28 @@ class BudgetBroker(_Broker):
     def _resolve_budget_orders(self, open_price: float) -> None:
         """Размер приказа «по бюджету» — по фактическому открытию целевого
         дня. Бюджета нет на один лот — приказ снимается с записью в журнале;
-        иначе приказ получает размер, который брокер библиотеки проверяет
-        маржой и исполняет."""
+        иначе приказ получает размер (у шорта со знаком минус, веха M11),
+        который брокер библиотеки проверяет маржой и исполняет."""
         for order in list(self.orders):
-            if not isinstance(order, BudgetOrder) or order.size > 0:
+            if not isinstance(order, BudgetOrder) or abs(order.size) > 0:
                 continue
             if order.budget is None:
                 # Штучный приказ округляется один раз, на открытии исполнения.
-                size = order.intent["planned_quantity"] // self._lot * self._lot
+                planned = order.intent["planned_quantity"] // self._lot * self._lot
+                size = planned if order.is_long else -planned
             else:
                 size = size_for_budget(order.budget, open_price, self._lot,
                                        self._sizing.spread_rate,
                                        self._sizing.commission_rate)
-                while size > 0 and not self._affordable(size, open_price):
-                    size -= self._lot
+                if not order.is_long:
+                    size = -size
+                while size != 0 and not self._affordable(size, open_price):
+                    size += self._lot if order.is_long else -self._lot
             if size == 0:
                 self.orders.remove(order)
                 self.journal.append({
-                    "kind": "entry", "side": "buy",
+                    "kind": "entry",
+                    "side": "buy" if order.is_long else "sell",
                     "exec_date": self._today().isoformat(),
                     "status": "cancelled",
                     "reason": "size_below_lot" if order.budget is None else "budget_below_lot",
@@ -482,7 +614,10 @@ class BudgetBroker(_Broker):
             if order.parent_trade is not None:
                 trade = closed[-1]
                 self.journal.append({
-                    "kind": "exit", "side": "sell", "exec_date": today,
+                    "kind": "exit",
+                    # сторона выхода: лонг продаёт, шорт откупает (веха M11)
+                    "side": "sell" if trade.size > 0 else "buy",
+                    "exec_date": today,
                     "status": "executed", "reason": None,
                     "signal_date": self._exit_signal_date,
                     "quantity": int(abs(trade.size)),
@@ -493,9 +628,11 @@ class BudgetBroker(_Broker):
                 continue
             if opened:
                 trade = opened[-1]
-                quantity = int(trade.size)
+                quantity = abs(int(trade.size))
                 self.journal.append({
-                    "kind": "entry", "side": "buy", "exec_date": today,
+                    "kind": "entry",
+                    "side": "buy" if trade.size > 0 else "sell",
+                    "exec_date": today,
                     "status": "executed", "reason": None,
                     "quantity": quantity, "price": float(trade.entry_price),
                     "open_price": open_price,
@@ -506,7 +643,9 @@ class BudgetBroker(_Broker):
             # библиотека сняла приказ: стоимости не хватило (штучный режим)
             quantity = int(abs(order.size))
             self.journal.append({
-                "kind": "entry", "side": "buy", "exec_date": today,
+                "kind": "entry",
+                "side": "buy" if order.is_long else "sell",
+                "exec_date": today,
                 "status": "cancelled", "reason": "insufficient_funds",
                 "quantity": 0, "price": None, "open_price": open_price,
                 "cost": self._unit_cost(quantity, open_price) * quantity,
@@ -521,7 +660,9 @@ class BudgetBroker(_Broker):
         for order in list(self.orders):
             if order.parent_trade is None:
                 self.journal.append({
-                    "kind": "entry", "side": "buy", "exec_date": None,
+                    "kind": "entry",
+                    "side": "buy" if order.is_long else "sell",
+                    "exec_date": None,
                     "status": "expired", "reason": None, "quantity": 0,
                     "price": None, "open_price": None, "cost": None,
                     **order.intent,
@@ -555,15 +696,17 @@ class BudgetBacktest(Backtest):
     """`Backtest` с брокером `BudgetBroker`: точка подмены — `Backtest._broker`
     (partial), из которого `run()` строит брокера на данных прогона.
     `stop_percent` — процент стопа паспорта (правило `stop(p)`), брокер
-    проверяет касание внутри бара."""
+    проверяет касание внутри бара; `key_rate` — ряд ставки ЦБ для платы
+    за заём (веха M11 монорепы)."""
 
     def __init__(self, *args, sizing: OrderSizing,
                  stop_percent: float | None = None,
-                 dividends: DividendPlan | None = None, **kwargs) -> None:
+                 dividends: DividendPlan | None = None,
+                 key_rate: dict[date, float] | None = None, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self._broker = partial(
             BudgetBroker, **self._broker.keywords, sizing=sizing,
-            stop_percent=stop_percent, dividends=dividends,
+            stop_percent=stop_percent, dividends=dividends, key_rate=key_rate,
         )
 
 

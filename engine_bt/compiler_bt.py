@@ -45,6 +45,11 @@ bt-механика сама даёт конвенцию «сигнал по з�
 конца периода, и отсечка не выглядит для индикатора обвалом; сырой ряд
 остаётся у библиотеки — по нему исполняются приказы, считается бюджет, стоп
 и кривая капитала.
+
+Составное правило И и шорт (веха M11 монорепы, решения Д1, Д9 в
+decisions.md вехи M11): И («and») — сигнал на баре, где истинны все условия;
+`side: "short"` — вход продаёт без позиции (`sell`), выход откупает
+(`position.close()`), позиции в сборщике сигналов со знаком.
 """
 
 from __future__ import annotations
@@ -60,7 +65,7 @@ from engine_bt.models import TaskRejected
 SUPPORTED_INDICATORS = ("sma", "ema", "rsi", "momentum", "channel",
                         "price", "const")
 SUPPORTED_RULES = ("cross_above", "cross_below",
-                   "threshold_above", "threshold_below", "stop")
+                   "threshold_above", "threshold_below", "stop", "and")
 PRICE_FIELDS = {"open": "Open", "high": "High", "low": "Low", "close": "Close"}
 
 
@@ -175,6 +180,14 @@ def _rule_signals(data, entry_rule: dict[str, Any] | None,
 
     def rule_series(rule: dict[str, Any]) -> pd.Series:
         kind = rule["op"]
+        if kind == "and":
+            # И условий (веха M11): истинность всех детей на том же баре;
+            # состав детей ограничен схемой (cross/threshold, без стопа)
+            series = None
+            for child in rule["all"]:
+                child_signal = rule_series(child)
+                series = child_signal if series is None else series & child_signal
+            return series
         if kind in ("cross_above", "cross_below"):
             left = _operand_series(data, rule["left"])
             right = _operand_series(data, rule["right"])
@@ -242,6 +255,10 @@ def compile_strategy(passport: dict[str, Any],
             costs = passport["costs"]
             self._spread_rate = costs["slippage_bp"] / 10_000.0
             self._commission_rate = costs["commission_bp"] / 10_000.0
+            # направление и плечо (веха M11): сторона входа и множитель
+            # бюджета; умолчания совпадают с DSL v1 (long, без плеча)
+            self._side = passport.get("side", "long")
+            self._leverage = float(passport.get("leverage", 1.0))
 
         def _place_entry(self) -> None:
             """Приказ входа по закрытию текущего (сигнального) бара — через
@@ -257,13 +274,14 @@ def compile_strategy(passport: dict[str, Any],
             cash = float(self.equity)
             day = self.data.index[-1].date()
             if self._pct is not None:
-                # (капитал × percent) / 100 — умножение вперёд деления:
-                # 100000 × 29 и 2900000/100 точны в двоичном float,
-                # budget = 29000.0 ровно (не 28999.999…, ревью M2 п. 3.1)
-                budget = cash * self._pct / 100.0
+                # (капитал × percent) / 100 × плечо — умножение вперёд
+                # деления: 100000 × 29 и 2900000/100 точны в двоичном
+                # float, budget = 29000.0 ровно (не 28999.999…, ревью M2
+                # п. 3.1); плечо — множитель бюджета (веха M11, решение Д2)
+                budget = cash * self._pct / 100.0 * self._leverage
                 broker.place_entry(
                     signal_date=day, ref_close=close, cash=cash,
-                    size=None, budget=budget,
+                    size=None, budget=budget, side=self._side,
                     planned=size_for_budget(
                         budget, close, broker.current_lot,
                         self._spread_rate, self._commission_rate,
@@ -271,12 +289,17 @@ def compile_strategy(passport: dict[str, Any],
                 )
                 return
             lot = broker.current_lot
-            size = None if broker.variable_lot else self._shares // lot * lot
+            size = self._shares // lot * lot
+            if not broker.variable_lot:
+                # шорт несёт размер со знаком (веха M11)
+                size = size if self._side == "long" else -size
+            else:
+                size = None
             # справочный размер дня решения — число бумаг паспорта, без
             # округления к лотам
             broker.place_entry(
                 signal_date=day, ref_close=close, cash=cash,
-                size=size, budget=None, planned=self._shares,
+                size=size, budget=None, side=self._side, planned=self._shares,
             )
 
         def next(self) -> None:
@@ -294,9 +317,10 @@ def compile_strategy(passport: dict[str, Any],
             self.collector.add(entry_signal, exit_signal,
                                int(self.position.size))
             if exit_signal:
-                if self.position.size > 0:
+                if self.position.size != 0:
                     # день решения — в журнал: библиотека создаёт приказ
-                    # выхода сама (Trade.close), минуя new_order
+                    # выхода сама (Trade.close), минуя new_order; у шорта
+                    # размер отрицательный — закрывается так же (веха M11)
                     self._broker.note_exit(self.data.index[-1].date())
                     self.position.close()
                 return

@@ -5,7 +5,7 @@ import pytest
 from pydantic import ValidationError
 
 from engine_bt.models import (
-    DSL_SCHEMA_VERSION,
+    DSL_SCHEMA_VERSIONS,
     CandleData,
     TaskRejected,
     load_pinned_schema,
@@ -25,10 +25,15 @@ PASSPORT = {
 }
 
 
-def test_pinned_schema_is_dsl_v1():
+def test_pinned_schema_is_dsl_v2():
+    """Схема v2 (веха M11 монорепы): читает паспорта v1 и v2 — обе версии
+    в перечне, новые возможности v2 в свойствах."""
     schema = load_pinned_schema()
-    assert schema["properties"]["schema_version"]["const"] == "1"
+    assert schema["properties"]["schema_version"]["enum"] == ["1", "2"]
     assert schema["properties"]["timeframe"]["const"] == "1d"
+    assert schema["properties"]["side"]["enum"] == ["long", "short"]
+    assert schema["properties"]["leverage"]["maximum"] == 4.0
+    assert "AndRule" in schema["$defs"]
     # строгая схема: неизвестных полей нет
     assert schema.get("additionalProperties") is False
 
@@ -37,9 +42,17 @@ def test_doc_example_passport_validates():
     validate_passport(PASSPORT)
 
 
+def test_v2_passport_validates():
+    v2 = dict(PASSPORT)
+    v2["schema_version"] = "2"
+    v2["side"] = "short"
+    v2["leverage"] = 2.0
+    validate_passport(v2)
+
+
 def test_wrong_schema_version_is_explicit_rejection():
     bad = dict(PASSPORT)
-    bad["schema_version"] = "2"
+    bad["schema_version"] = "3"
     with pytest.raises(TaskRejected, match="schema_version"):
         validate_passport(bad)
     # и вообще чужой формат строки
@@ -51,8 +64,8 @@ def test_wrong_schema_version_is_explicit_rejection():
 
 def test_unknown_field_rejected_by_pinned_schema():
     bad = dict(PASSPORT)
-    bad["leverage"] = 2.0
-    with pytest.raises(TaskRejected, match="leverage"):
+    bad["stop_loss_pct"] = 2.0
+    with pytest.raises(TaskRejected, match="stop_loss_pct"):
         validate_passport(bad)
 
 
@@ -108,5 +121,6 @@ def test_candles_bad_price_rejected():
         CandleData.model_validate(_candles(open=[100.0, -5.0, 100.0]))
 
 
-def test_schema_version_constant_matches_pinned():
-    assert DSL_SCHEMA_VERSION == "1"
+def test_schema_versions_match_pinned():
+    """Схема v2 (веха M11 монорепы): движок исполняет паспорта v1 и v2."""
+    assert DSL_SCHEMA_VERSIONS == ("1", "2")

@@ -3,8 +3,9 @@
 Формат результата совместим с `backtest_result` монорепо (тот же набор
 полей, обе половины сериализуются в одну модель — сверка этапа M2.4).
 Никакой зависимости от кода монорепо: вход валидируется по пиннутой копии
-`schemas/dsl-v1.schema.json` (ст. I, II); несовпадение `schema_version` —
-явный отказ задачи, не молчаливый разбор (воспроизводимость входов, ст. VI).
+`schemas/dsl-v2.schema.json` (ст. I, II; веха M11 монорепы — схема v2,
+читающая и паспорта v1); несовпадение `schema_version` — явный отказ
+задачи, не молчаливый разбор (воспроизводимость входов, ст. VI).
 """
 
 from __future__ import annotations
@@ -18,14 +19,15 @@ from typing import Any, Literal
 import jsonschema
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-SCHEMA_PATH = Path(__file__).resolve().parent.parent / "schemas" / "dsl-v1.schema.json"
+SCHEMA_PATH = Path(__file__).resolve().parent.parent / "schemas" / "dsl-v2.schema.json"
 TASK_SCHEMA_VERSION = "task-v1"
 RESULT_SCHEMA_VERSION = "result-1"
 RUN_SCHEMA_VERSION = "run-1"
-DSL_SCHEMA_VERSION = "1"
-"""Версия схемы DSL, которую этот движок умеет исполнять; берётся из
-пиннутой копии схемы (см. test_contract.py — копия сверяется с экспортом
-монорепо)."""
+DSL_SCHEMA_VERSIONS = ("1", "2")
+"""Версии схемы DSL, которые этот движок умеет исполнять: «2» — шорт,
+плечо и логическое И (веха M11 монорепы), «1» — прежние паспорта без новых
+полей (умолчания точно воспроизводят их семантику). Чужая версия — явный
+отказ; см. test_contract.py — копия схемы сверяется с экспортом монорепо."""
 
 
 class TaskRejected(ValueError):
@@ -47,10 +49,10 @@ def validate_passport(passport: dict[str, Any]) -> None:
     """Валидация паспорта по пиннутой JSON Schema + явные проверки,
     которые схема не переносит (порядок периода) и версии документа."""
     version = passport.get("schema_version")
-    if version != DSL_SCHEMA_VERSION:
+    if version not in DSL_SCHEMA_VERSIONS:
         raise TaskRejected(
             f"несовпадение schema_version: задача заявляет {version!r}, "
-            f"движок исполняет только {DSL_SCHEMA_VERSION!r} — явный отказ"
+            f"движок исполняет только {DSL_SCHEMA_VERSIONS!r} — явный отказ"
         )
     schema = load_pinned_schema()
     try:
@@ -59,7 +61,7 @@ def validate_passport(passport: dict[str, Any]) -> None:
         path = "/".join(str(p) for p in exc.absolute_path)
         raise TaskRejected(
             f"паспорт не прошёл валидацию по пиннутой схеме "
-            f"(schema v{DSL_SCHEMA_VERSION}) на {path or '<корень>'}: "
+            f"(schema v{version!r}) на {path or '<корень>'}: "
             f"{exc.message}"
         ) from exc
     period = passport.get("period", {})
@@ -362,8 +364,11 @@ class Trade(BaseModel):
     quantity: int = Field(ge=0)
     commission: float = Field(ge=0)
     pnl: float
-    dividends: float = Field(default=0.0, ge=0)
-    """Нетто-дивиденды сделки за время позиции (веха M9 монорепы, этап 8)."""
+    dividends: float = Field(default=0.0)
+    """Нетто-дивиденды сделки за время позиции (веха M9 монорепы, этап 8);
+    у шорта — выплаченный дивиденд со знаком минус (веха M11)."""
+    borrow_fees: float = Field(default=0.0, ge=0)
+    """Плата за заём за время сделки (веха M11 монорепы)."""
     reinvested: int = Field(default=0, ge=0)
     """Бумаг, докупленных на дивиденды; quantity — размер на выходе."""
     exit_on_ex_date: bool = False
@@ -421,7 +426,8 @@ class BarSignal(BaseModel):
     date: str
     entry_signal: bool
     exit_signal: bool
-    position: int = Field(ge=0)
+    position: int
+    """Позиция по итогам дня со знаком: отрицательная — шорт (веха M11)."""
 
 
 class OrderRecord(BaseModel):

@@ -117,9 +117,11 @@ def win_rate(pnls: list[float]) -> float | None:
 
 
 def exposure(positions: list[int]) -> float:
+    """Доля дней с ненулевой позицией; позиция со знаком (веха M11):
+    и лонг, и шорт — «в рынке». Зеркало backtest.metrics.exposure."""
     if not positions:
         return 0.0
-    return sum(1 for p in positions if p > 0) / len(positions)
+    return sum(1 for p in positions if p != 0) / len(positions)
 
 
 def buyhold_return(capital: float, first_open: float, last_close: float,
