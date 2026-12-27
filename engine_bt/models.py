@@ -447,11 +447,13 @@ class OrderRecord(BaseModel):
     price: float | None = None
     reason: (
         Literal["insufficient_funds", "budget_below_lot", "size_below_lot",
-                "period_end", "stop_touch"]
+                "period_end", "stop_touch", "no_funds"]
         | None
     ) = None
     """stop_touch — выход по стопу от касания уровня внутри дня (веха M9,
-    этап 5): исполнен в день касания, сигнал и исполнение — одна дата."""
+    этап 5): исполнен в день касания, сигнал и исполнение — одна дата.
+    no_funds — средств нет: капитал без позиции неположительный, приказ
+    с отрицательным бюджетом не строится (веха M11, решение Д4)."""
     exit_on_ex_date: bool = False
     """Выход по стопу пришёлся на день дивидендной отсечки (веха M9
     монорепы, этап 8): сырой гэп мог ложно сработать стопом. У приказов
@@ -460,8 +462,12 @@ class OrderRecord(BaseModel):
     ref_close: float | None = None
     open_price: float | None = None
     budget: float | None = Field(default=None, ge=0)
+    """Отрицательным не бывает: при отсутствии средств приказ не строится
+    с причиной no_funds (веха M11, Д4)."""
     cost: float | None = Field(default=None, ge=0)
-    cash: float | None = Field(default=None, ge=0)
+    cash: float | None = None
+    """Капитал без позиции в день приказа — фактический знаковый остаток:
+    минус допустим и сохраняется как есть (веха M11, Д4)."""
 
     @model_validator(mode="after")
     def _consistent(self) -> OrderRecord:

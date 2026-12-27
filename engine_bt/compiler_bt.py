@@ -273,6 +273,22 @@ def compile_strategy(passport: dict[str, Any],
             close = float(self.data.Close[-1])
             cash = float(self.equity)
             day = self.data.index[-1].date()
+            if cash <= 0:
+                # Д4 (веха M11): капитал без позиции неположительный —
+                # приказ с отрицательным бюджетом не строится; причина
+                # и фактический знаковый остаток — в журнале (Spec 6 ревью
+                # вехи M11 монорепы, синхронно с engine_vector)
+                broker.journal.append({
+                    "kind": "entry",
+                    "side": "buy" if self._side == "long" else "sell",
+                    "exec_date": None,
+                    "status": "cancelled", "reason": "no_funds",
+                    "quantity": 0, "price": None, "open_price": None,
+                    "cost": None, "signal_date": day.isoformat(),
+                    "ref_close": close, "cash": cash, "budget": None,
+                    "planned_quantity": None,
+                })
+                return
             if self._pct is not None:
                 # (капитал × percent) / 100 × плечо — умножение вперёд
                 # деления: 100000 × 29 и 2900000/100 точны в двоичном
@@ -291,8 +307,10 @@ def compile_strategy(passport: dict[str, Any],
             lot = broker.current_lot
             size = self._shares // lot * lot
             if not broker.variable_lot:
-                # шорт несёт размер со знаком (веха M11)
-                size = size if self._side == "long" else -size
+                # шорт несёт размер со знаком (веха M11); «меньше лота» —
+                # по числу бумаг, не по знаку: -planned — валидный размер
+                # шорта, ноль — реальный отказ штучного режима
+                size = (size if self._side == "long" else -size) if size > 0 else 0
             else:
                 size = None
             # справочный размер дня решения — число бумаг паспорта, без

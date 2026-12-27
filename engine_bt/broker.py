@@ -217,7 +217,7 @@ class BudgetBroker(_Broker):
             "cash": cash, "budget": budget, "planned_quantity": planned,
         }
         order_side = 1.0 if side == "long" else -1.0
-        if size is not None and size <= 0:
+        if size is not None and size == 0:
             self.journal.append({
                 "kind": "entry", "side": "buy" if side == "long" else "sell",
                 "exec_date": None,
@@ -309,6 +309,37 @@ class BudgetBroker(_Broker):
         self._deal_borrow += fee
         self._loan += fee if trade.size > 0 else 0.0
         self._borrow_last_day = day
+
+    def _accrue_borrow_remaining(self, mark: float) -> None:
+        """Хвост платы за заём при раннем закрытии сделки (Spec 7 ревью
+        вехи M11 монорепы, синхронно с engine_vector._charge_borrow
+        remaining=True): закрытие по сигналу на открытии или стопом внутри
+        бара случается ДО начисления за этот бар — заём за прошедшие
+        календарные дни с последней отметки (кроме уже начисленного дня
+        отметки) не должен пропадать; у сделки без единой отметки (выход
+        в день входа) начисления нет. Оценка долга — по цене закрытия
+        сделки; ставка — ключевая ставка дня закрытия."""
+        if not self.trades:
+            return
+        trade = self.trades[0]
+        debt = abs(int(trade.size)) * mark if trade.size < 0 else self._loan
+        if debt <= 0 or self._borrow_last_day is None:
+            return
+        day = self._today()
+        days = (day - self._borrow_last_day).days - 1
+        if days <= 0:
+            return
+        try:
+            rate_pct = self._key_rate[day]
+        except KeyError as exc:
+            raise TaskRejected(
+                f"ряд ключевой ставки не покрывает день {day.isoformat()} "
+                f"(плата за заём, веха M11)"
+            ) from exc
+        fee = borrow_fee(debt, rate_pct, days)
+        self._cash -= fee
+        self._deal_borrow += fee
+        self._loan += fee if trade.size > 0 else 0.0
 
     def _open_trade(self, price: float, size: int,
                     sl: float | None, tp: float | None,
@@ -512,8 +543,10 @@ class BudgetBroker(_Broker):
         от суммы исполнения (`_close_trade` считает её от переданной цены).
         Зеркально векторной половине (engine_vector._close_position).
         Полное закрытие сливает дивидендный остаток в капитал (веха M9
-        монорепы, этап 8)."""
+        монорепы, этап 8). Полное закрытие раньше начисления за этот бар
+        сначала берёт хвост платы за заём (Spec 7 ревью вехи M11)."""
         if trade.size + size == 0:
+            self._accrue_borrow_remaining(price)
             self._release_dividends(trade)
         super()._reduce_trade(
             trade, self._adjusted_price(size, price), size, time_index,
