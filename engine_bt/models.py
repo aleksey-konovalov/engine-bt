@@ -561,7 +561,7 @@ class BacktestResult(BaseModel):
 __all__ = [
     "DIVIDENDS_NOTE_OFF",
     "DIVIDENDS_NOTE_ON",
-    "DSL_SCHEMA_VERSION",
+    "DSL_SCHEMA_VERSIONS",
     "RESULT_SCHEMA_VERSION",
     "TASK_SCHEMA_VERSION",
     "BacktestResult",
